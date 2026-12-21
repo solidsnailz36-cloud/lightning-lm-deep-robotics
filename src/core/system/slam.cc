@@ -15,6 +15,7 @@
 #include "wrapper/slam_recorder.h"
 
 #include <yaml-cpp/yaml.h>
+#include <chrono>
 #include <filesystem>
 #include <opencv2/opencv.hpp>
 
@@ -102,6 +103,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 
         imu_sub_ = node_->create_subscription<sensor_msgs::msg::Imu>(
             imu_topic_, imu_qos, [this](sensor_msgs::msg::Imu::SharedPtr msg) {
+                const auto arrival = std::chrono::steady_clock::now();
                 console::ReceivedImu();
                 IMUPtr imu = std::make_shared<IMU>();
                 imu->timestamp = ToSec(msg->header.stamp);
@@ -112,19 +114,33 @@ bool SlamSystem::Init(const std::string& yaml_path) {
                 imu->angular_velocity =
                     Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
 
-                sensor_queue_.AddMessage([this, imu]() { ProcessIMU(imu); }, sizeof(IMU) + 128);
+                sensor_queue_.AddMessage([this, imu, arrival]() {
+                    const auto delay = std::chrono::steady_clock::now() - arrival;
+                    LOG(INFO) << "Queue us Imu " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
+                    ProcessIMU(imu);
+                }, sizeof(IMU) + 128);
             });
 
         cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
             cloud_topic_, lidar_qos, [this](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
+                const auto arrival = std::chrono::steady_clock::now();
                 console::ReceivedLidar();
-                sensor_queue_.AddMessage([this, cloud]() { ProcessLidar(cloud); }, cloud->data.size() + sizeof(*cloud) + 256);
+                sensor_queue_.AddMessage([this, cloud, arrival]() {
+                    const auto delay = std::chrono::steady_clock::now() - arrival;
+                    LOG(INFO) << "Queue us Lidar " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
+                    ProcessLidar(cloud);
+                }, cloud->data.size() + sizeof(*cloud) + 256);
             });
 
         livox_sub_ = node_->create_subscription<livox_ros_driver2::msg::CustomMsg>(
             livox_topic_, lidar_qos, [this](livox_ros_driver2::msg::CustomMsg ::SharedPtr cloud) {
+                const auto arrival = std::chrono::steady_clock::now();
                 console::ReceivedLidar();
-                sensor_queue_.AddMessage([this, cloud]() { ProcessLidar(cloud); },
+                sensor_queue_.AddMessage([this, cloud, arrival]() {
+                    const auto delay = std::chrono::steady_clock::now() - arrival;
+                    LOG(INFO) << "Queue us Lidar " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
+                    ProcessLidar(cloud);
+                },
                                         cloud->points.size() * sizeof(cloud->points[0]) + sizeof(*cloud) + 128);
             });
 
