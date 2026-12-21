@@ -1,4 +1,6 @@
 #include "pointcloud_preprocess.h"
+#include <algorithm>
+#include <cmath>
 #include <execution>
 
 #include <glog/logging.h>
@@ -109,11 +111,19 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         added_pt.z = pl_orig.points[i].z;
         added_pt.intensity = pl_orig.points[i].intensity;
 
-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;
+        if (sanitize_time_ && (!std::isfinite(range) || !std::isfinite(added_pt.timestamp) ||
+                               std::abs(added_pt.timestamp) > 250.0)) {
+            continue;
+        }
 
         cloud_out_.points.push_back(added_pt);
     }
 
+    if (sanitize_time_) {
+        std::sort(cloud_out_.begin(), cloud_out_.end(),
+                  [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; });
+    }
     cloud_out_.width = cloud_out_.size();
     cloud_out_.height = 1;
     cloud_out_.is_dense = false;

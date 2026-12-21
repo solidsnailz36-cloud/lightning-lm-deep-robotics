@@ -40,6 +40,7 @@ class ImuProcess {
 
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
+    void SetOverlapDeskew(bool enabled) { overlap_deskew_ = enabled; }
     bool UseIMUFilter() const { return use_imu_filter_; }
 
     double GetMeanAccNorm() const { return mean_acc_.norm(); }
@@ -63,6 +64,8 @@ class ImuProcess {
     std::deque<lightning::IMUPtr> imu_queue_;
 
     std::vector<Pose6D> imu_pose_;
+    bool overlap_deskew_ = false;
+    std::deque<Pose6D> motion_history_;  // absolute interval start, acceleration and angular rate
     Mat3d R_lidar_imu_ = Mat3d ::Identity();
     Vec3d t_lidar_mu_ = Vec3d ::Zero();
     Vec3d mean_acc_ = Vec3d::Zero();
@@ -101,6 +104,8 @@ inline void ImuProcess::Reset() {
 
     imu_need_init_ = true;
     init_iter_num_ = 1;
+    motion_history_.clear();
+    last_lidar_end_time_ = 0;
     imu_queue_.clear();
     imu_pose_.clear();
     last_imu_.reset(new lightning::IMU());
@@ -185,7 +190,28 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** Initialize IMU pose ***/
     auto imu_state = kf_state.GetX();
     imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    const double anchor = last_lidar_end_time_ > 0 ? last_lidar_end_time_ : last_imu_->timestamp;
+    imu_pose_.emplace_back(overlap_deskew_ ? anchor - pcl_beg_time : 0.0, acc_s_last_, angvel_last_,
+                           imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    if (overlap_deskew_) {
+        // Reconstruct the overlap backwards from the corrected pose, without re-integrating the filter.
+        for (auto it = motion_history_.rbegin(); it != motion_history_.rend(); ++it) {
+            auto &right = imu_pose_.back();
+            if (right.offset_time <= 0) break;
+            const double left = std::max(0.0, it->offset_time - pcl_beg_time);
+            const double span = right.offset_time - left;
+            if (span <= 0) continue;
+            right.gyr = it->gyr;
+            right.acc = it->acc;
+            Pose6D prev = right;
+            prev.offset_time = left;
+            prev.rot = right.rot * math::exp(-right.gyr, span).matrix();
+            prev.pos -= right.vel * span - 0.5 * right.acc * span * span;
+            prev.vel -= right.acc * span;
+            imu_pose_.push_back(prev);
+        }
+        std::reverse(imu_pose_.begin(), imu_pose_.end());
+    }
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -253,6 +279,10 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             acc_s_last_.setZero();
         }
 
+        if (overlap_deskew_ && tail->timestamp > pcl_end_time - 0.25) {
+            motion_history_.emplace_back(tail->timestamp - dt, acc_s_last_, angvel_last_, Vec3d::Zero(),
+                                         Vec3d::Zero(), Mat3d::Identity());
+        }
         double &&offs_t = tail->timestamp - pcl_beg_time;
         imu_pose_.emplace_back(
             Pose6D(offs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
@@ -266,11 +296,15 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     imu_state = kf_state.GetX();
     last_imu_ = meas.imu_.back();
     last_lidar_end_time_ = pcl_end_time;
+    while (!motion_history_.empty() && motion_history_.front().offset_time < pcl_end_time - 0.25)
+        motion_history_.pop_front();
 
     /*** sort point clouds by offset time ***/
     pcl_out = meas.scan_;
-    std::sort(pcl_out->points.begin(), pcl_out->points.end(),
-              [](const PointType &p1, const PointType &p2) { return p1.timestamp < p2.timestamp; });
+    auto earlier = [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; };
+    if (!std::is_sorted(pcl_out->begin(), pcl_out->end(), earlier)) {
+        std::sort(pcl_out->begin(), pcl_out->end(), earlier);
+    }
 
     /*** undistort each lidar point (backward propagation) ***/
     if (pcl_out->empty()) {
@@ -287,7 +321,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
+        for (; it_pcl->timestamp * 1e-3 >= head->offset_time; --it_pcl) {
             dt = it_pcl->timestamp / double(1000) - head->offset_time;
 
             /* Transform to the 'end' frame, using only the rotation
@@ -308,9 +342,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
 
-            if (it_pcl == pcl_out->points.begin()) {
-                break;
-            }
+            if (it_pcl == pcl_out->points.begin()) return;
         }
     }
 }
