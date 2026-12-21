@@ -163,6 +163,8 @@ class LaserMapping {
     std::vector<char> point_selected_surf_;  // selected points
     std::vector<Vec4f> plane_coef_;          // plane coeffs
 
+    // Serializes LiDAR producers and the shared conversion scratch space.
+    std::mutex mtx_preprocess_;
     std::mutex mtx_buffer_;
     std::deque<double> time_buffer_;
 

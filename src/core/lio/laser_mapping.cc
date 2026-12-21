@@ -422,7 +422,7 @@ void LaserMapping::MakeKF() {
 }
 
 void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
-    UL lock(mtx_buffer_);
+    UL preprocess_lock(mtx_preprocess_);
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
@@ -432,9 +432,6 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
                 LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
                 return;
             }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
@@ -455,15 +452,19 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
                 begin += first_ms * 1e-3;
                 for (auto &pt : *cloud) pt.timestamp -= first_ms;
             }
+            UL lock(mtx_buffer_);
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(begin);
+            const double latest_imu = last_timestamp_imu_;
             last_timestamp_lidar_ = std::max(last_timestamp_lidar_, timestamp);
+            lock.unlock();
+            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp << ", latest imu: " << latest_imu;
         },
         "Preprocess (Standard)");
 }
 
 void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg) {
-    UL lock(mtx_buffer_);
+    UL preprocess_lock(mtx_preprocess_);
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
@@ -479,6 +480,7 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
 
+            UL lock(mtx_buffer_);
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
@@ -487,7 +489,7 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
 }
 
 void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
-    UL lock(mtx_buffer_);
+    UL preprocess_lock(mtx_preprocess_);
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
@@ -500,6 +502,7 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
                 return;
             }
 
+            UL lock(mtx_buffer_);
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
             last_timestamp_lidar_ = timestamp;
