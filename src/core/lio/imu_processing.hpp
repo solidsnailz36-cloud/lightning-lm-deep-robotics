@@ -285,8 +285,13 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             continue;
         }
 
-        angvel_avr = .5 * (head->angular_velocity + tail->angular_velocity);
-        acc_avr = .5 * (head->linear_acceleration + tail->linear_acceleration);
+        // Integrate only the unconsumed part of a sample interval straddling scan end.
+        double head_weight = 0.5;
+        if (gap_guard_ && cursor > head->timestamp) {
+            head_weight *= (tail->timestamp - cursor) / (tail->timestamp - head->timestamp);
+        }
+        angvel_avr = head_weight * head->angular_velocity + (1.0 - head_weight) * tail->angular_velocity;
+        acc_avr = head_weight * head->linear_acceleration + (1.0 - head_weight) * tail->linear_acceleration;
 
         acc_avr = acc_avr * G_m_s2 / mean_acc_.norm();  // - state_inout.ba;
 
@@ -345,7 +350,24 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     if (gap_guard_ && (dt > 0.03 || cursor == anchor)) {
         coast_to(pcl_end_time);
     } else if (dt > 0) {
+        if (gap_guard_) {
+            // The latest measured sample is the causal boundary value for this short remainder.
+            gyro = v_imu.back()->angular_velocity;
+            acc = v_imu.back()->linear_acceleration * (G_m_s2 / mean_acc_.norm());
+        }
         kf_state.Predict(dt, Q_, gyro, acc);
+        if (gap_guard_) {
+            const auto &end = kf_state.GetX();
+            angvel_last_ = gyro - end.bg_;
+            acc_s_last_ = end.rot_ * (acc - end.ba_) + end.grav_.vec_;
+            if (kf_state.ConstantVelocity()) acc_s_last_.setZero();
+            imu_pose_.emplace_back(pcl_end_time - pcl_beg_time, acc_s_last_, angvel_last_, end.vel_, end.pos_,
+                                   end.rot_.matrix());
+            if (overlap_deskew_) {
+                motion_history_.emplace_back(cursor, acc_s_last_, angvel_last_, Vec3d::Zero(), Vec3d::Zero(),
+                                             Mat3d::Identity());
+            }
+        }
     }
     if (gap_guard_) kf_state.SetTime(pcl_end_time);
 
