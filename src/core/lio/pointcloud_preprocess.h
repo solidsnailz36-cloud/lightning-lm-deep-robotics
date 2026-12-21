@@ -40,6 +40,7 @@ class PointCloudPreprocess {
     int &NumScans() { return num_scans_; }
     int &PointFilterNum() { return point_filter_num_; }
     float &TimeScale() { return time_scale_; }
+    bool sanitize_time_ = false;  // Set by the M20 front end only.
     LidarType GetLidarType() const { return lidar_type_; }
     void SetLidarType(LidarType lt) { lidar_type_ = lt; }
 

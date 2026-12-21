@@ -108,6 +108,8 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         LOG(INFO) << "Using Velodyne 32 Lidar";
     } else if (lidar_type == 3) {
         preprocess_->SetLidarType(LidarType::ROBOSENSE);
+        preprocess_->sanitize_time_ = yaml["fasterlio"]["sanitize_lidar_time"].as<bool>(true);
+        p_imu_->SetOverlapDeskew(preprocess_->sanitize_time_);
         LOG(INFO) << "Using RoboSense LiDAR";
     } else {
         LOG(WARNING) << "unknown lidar_type";
@@ -383,7 +385,8 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
         [&, this]() {
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
+            const bool timed = preprocess_->sanitize_time_;
+            if (timestamp < last_timestamp_lidar_ - (timed ? 0.02 : 0.0)) {
                 LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
                 return;
             }
@@ -393,10 +396,26 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
 
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
-
+            double begin = timestamp;
+            if (timed) {
+                if (cloud->size() < 2 || cloud->back().timestamp <= cloud->front().timestamp) {
+                    LOG(WARNING) << "No usable scan time interval";
+                    return;
+                }
+                const double end = timestamp + cloud->back().timestamp * 1e-3;
+                if (end <= last_accepted_end_) {
+                    LOG(WARNING) << "Discard stale scan end, dt: " << end - last_accepted_end_;
+                    return;
+                }
+                if (timestamp < last_timestamp_lidar_) LOG(INFO) << "Accepted interleaved header";
+                last_accepted_end_ = end;
+                const double first_ms = cloud->front().timestamp;
+                begin += first_ms * 1e-3;
+                for (auto &pt : *cloud) pt.timestamp -= first_ms;
+            }
             lidar_buffer_.push_back(cloud);
-            time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            time_buffer_.push_back(begin);
+            last_timestamp_lidar_ = std::max(last_timestamp_lidar_, timestamp);
         },
         "Preprocess (Standard)");
 }
@@ -466,7 +485,8 @@ bool LaserMapping::SyncPackages() {
         if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
+        } else if (!preprocess_->sanitize_time_ &&
+                   measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else {
             scan_num_++;
