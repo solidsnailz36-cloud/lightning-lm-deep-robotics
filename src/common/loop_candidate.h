@@ -20,6 +20,7 @@ struct LoopCandidate {
     uint64_t idx2_ = 0;
     SE3 Tij_;
 
+    bool consistent_ = false;
     double ndt_score_ = 0.0;
 };
 
