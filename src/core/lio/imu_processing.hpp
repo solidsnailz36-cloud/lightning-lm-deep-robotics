@@ -222,9 +222,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d gyro = Vec3d::Zero();
 
     if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
+        // The carry sample is already filtered. Never feed it back into the history.
+        for (size_t i = overlap_deskew_ ? 1 : 0; i < v_imu.size(); ++i) {
+            v_imu[i] = std::make_shared<IMU>(filter_.Filter(*v_imu[i]));
         }
     }
 
@@ -294,7 +294,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     kf_state.Predict(dt, Q_, gyro, acc);
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
     while (!motion_history_.empty() && motion_history_.front().offset_time < pcl_end_time - 0.25)
         motion_history_.pop_front();
