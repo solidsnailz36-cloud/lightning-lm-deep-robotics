@@ -41,6 +41,11 @@ class LoopClosing {
 
         double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
 
+        bool local_submaps_ = true;
+        bool finish_revisit_ = true;
+        bool on_demand_ = true;
+        double min_overlap_ = 0.35;
+        double loop_chi2_ = 12.592;  // Six residuals, nominal 95% gate.
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;
         double height_noise_ = 0.1;
@@ -53,6 +58,7 @@ class LoopClosing {
 
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
+    void FinishPending();
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
 
     /// 如果检测到新地回环并发生了优化，则调用回调
@@ -62,7 +68,7 @@ class LoopClosing {
    protected:
     void HandleKF(Keyframe::Ptr kf);
 
-    void DetectLoopCandidates();
+    void DetectLoopCandidates(bool final = false);
 
     /// 计算回环候选位姿
     void ComputeLoopCandidates();
@@ -71,7 +77,9 @@ class LoopClosing {
     void ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
-    void PoseOptimization();
+    void AppendOdometry();
+    void PoseOptimization(bool final = false);
+    Keyframe::Ptr finalized_;
 
     Options options_;
 
