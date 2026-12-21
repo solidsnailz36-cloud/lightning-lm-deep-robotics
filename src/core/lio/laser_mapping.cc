@@ -76,7 +76,15 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         ivox_nearby_type = yaml["fasterlio"]["ivox_nearby_type"].as<int>();
         use_aa_ = yaml["fasterlio"]["use_aa"].as<bool>();
         // Preserve the historical default, but honor the Mid360 preset's raw IMU setting.
-        p_imu_->SetUseIMUFilter(yaml["fasterlio"]["imu_filter"].as<bool>(true));
+        const auto lio = yaml["fasterlio"];
+        p_imu_->SetUseIMUFilter(lio["imu_filter"].as<bool>(true));
+        gap_guard_ = lidar_type == 3 && lio["imu_gap_guard"].as<bool>(true);
+        const double max_gyro = lio["max_gyro_rad_s"].as<double>(6.0);
+        const double max_acc = lio["max_acc_m_s2"].as<double>(40.0);
+        if (!(max_gyro > 0 && max_acc > 0)) return false;
+        p_imu_->SetMotionGuard(gap_guard_, lidar_type == 3 && lio["physical_imu_filter"].as<bool>(true),
+                               max_gyro, max_acc);
+        preprocess_->sanitize_time_ = lidar_type == 3 && lio["sanitize_lidar_time"].as<bool>(true);
         const auto motion_model = yaml["fasterlio"]["motion_model"].as<std::string>("inertial");
         if (motion_model != "inertial" && motion_model != "constant_velocity") {
             LOG(ERROR) << "Unknown motion_model: " << motion_model;
@@ -108,7 +116,6 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         LOG(INFO) << "Using Velodyne 32 Lidar";
     } else if (lidar_type == 3) {
         preprocess_->SetLidarType(LidarType::ROBOSENSE);
-        preprocess_->sanitize_time_ = yaml["fasterlio"]["sanitize_lidar_time"].as<bool>(true);
         p_imu_->SetOverlapDeskew(preprocess_->sanitize_time_);
         LOG(INFO) << "Using RoboSense LiDAR";
     } else {
@@ -154,6 +161,11 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
     double timestamp = imu->timestamp;
 
     UL lock(mtx_buffer_);
+    if (gap_guard_ && (!std::isfinite(timestamp) || !imu->linear_acceleration.allFinite() ||
+                       !imu->angular_velocity.allFinite() || timestamp <= last_timestamp_imu_)) {
+        LOG(WARNING) << "Rejected invalid or stale IMU";
+        return;
+    }
     if (timestamp < last_timestamp_imu_) {
         LOG(WARNING) << "imu loop back, clear buffer";
         imu_buffer_.clear();
@@ -163,7 +175,7 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
         /// 更新最新imu状态
         const double dt = timestamp - kf_imu_.GetX().timestamp_;
         if (dt > 0) {
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+            p_imu_->PredictLatest(kf_imu_, dt, *imu);
             kf_imu_.SetTime(timestamp);
         }
 
@@ -271,6 +283,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         cur_pts = scan_down_body_->size();
     }
 
+    bool rejected = false;
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
 
@@ -282,10 +295,21 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             plane_coef_.resize(cur_pts, Vec4f::Zero());
 
             auto old_state = kf_.GetX();
+            const auto old_cov = kf_.GetP();
 
             kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
             state_point_ = kf_.GetX();
 
+            if (gap_guard_ && (effect_feat_num_ < 12 || !state_point_.ToState().allFinite() ||
+                               !kf_.GetP().allFinite() || (state_point_.pos_ - old_state.pos_).norm() > 2.0 ||
+                               (state_point_.rot_.inverse() * old_state.rot_).log().norm() > 0.6)) {
+                rejected = true;
+                old_state.vel_ *= 0.5;
+                kf_.ChangeX(old_state);
+                kf_.ChangeP(old_cov);
+                state_point_ = old_state;
+                LOG(WARNING) << "Rejected degraded LiDAR update, matches: " << effect_feat_num_;
+            }
             if (keep_first_imu_estimation_ && all_keyframes_.size() < 5 &&
                 (old_state.rot_.inverse() * state_point_.rot_).log().norm() > 0.3 * M_PI / 180) {
                 kf_.ChangeX(old_state);
@@ -306,12 +330,16 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         "IEKF Solve and Update");
 
     // update local map
-    Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+    if (!rejected) Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
 
     LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " down " << cur_pts
               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
     console::Odometry(cur_pts, effect_feat_num_, state_point_.pos_.x(), state_point_.pos_.y(), state_point_.pos_.z());
 
+    if (rejected) {
+        UpdateIMUPrediction();
+        return false;
+    }
     /// keyframes
     if (last_kf_ == nullptr) {
         MakeKF();
@@ -344,7 +372,7 @@ void LaserMapping::UpdateIMUPrediction() {
     for (const auto &imu : imu_buffer_) {
         const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
         if (dt > 0) {
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+            p_imu_->PredictLatest(kf_imu_, dt, *imu);
             kf_imu_.SetTime(imu->timestamp);
         }
     }
@@ -473,7 +501,9 @@ bool LaserMapping::SyncPackages() {
         lidar_pushed_ = false;
         LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
     }
-    if (lidar_buffer_.empty() || imu_buffer_.empty()) {
+    // A second complete scan bounds the wait without using a wall-clock timeout.
+    const bool can_coast = gap_guard_ && p_imu_->IsIMUInited() && lidar_buffer_.size() >= 2;
+    if (lidar_buffer_.empty() || (imu_buffer_.empty() && !can_coast)) {
         return false;
     }
 
@@ -501,21 +531,14 @@ bool LaserMapping::SyncPackages() {
         lidar_pushed_ = true;
     }
 
-    if (last_timestamp_imu_ < lidar_end_time_) {
+    if (last_timestamp_imu_ < lidar_end_time_ && !can_coast) {
         return false;
     }
 
     /*** push imu_ data, and pop from imu_ buffer ***/
-    double imu_time = imu_buffer_.front()->timestamp;
     measures_.imu_.clear();
-    while ((!imu_buffer_.empty()) && (imu_time < lidar_end_time_)) {
-        imu_time = imu_buffer_.front()->timestamp;
-        if (imu_time > lidar_end_time_) {
-            break;
-        }
-
+    while (!imu_buffer_.empty() && imu_buffer_.front()->timestamp <= lidar_end_time_) {
         measures_.imu_.push_back(imu_buffer_.front());
-
         imu_buffer_.pop_front();
     }
 

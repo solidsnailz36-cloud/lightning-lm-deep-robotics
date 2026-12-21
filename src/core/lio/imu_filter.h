@@ -40,6 +40,14 @@ class IMUFilter {
    public:
     IMUFilter() { prev_filtered_.timestamp = -1; }
 
+    static IMU LimitMotion(IMU sample, double max_gyro, double max_acc) {
+        const double rate = sample.angular_velocity.norm();
+        const double acc = sample.linear_acceleration.norm();
+        if (rate > max_gyro) sample.angular_velocity *= max_gyro / rate;
+        if (acc > max_acc) sample.linear_acceleration *= max_acc / acc;
+        return sample;
+    }
+
     // 设置滤波参数
     void SetMedianWindowSize(int size) {
         if (size >= 3 && size % 2 == 1) {

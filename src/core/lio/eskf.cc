@@ -6,6 +6,25 @@
 
 namespace lightning {
 
+void ESKF::Coast(double dt) {
+    if (dt <= 0) return;
+    // Exponential decay limits displacement even during a prolonged outage.
+    constexpr double tau = 3.0;
+    const double decay = std::exp(-dt / tau);
+    const double travel = tau * (1.0 - decay);
+    x_.pos_ += x_.vel_ * travel;
+    x_.vel_ *= decay;
+    x_.timestamp_ += dt;
+    CovType F = CovType::Identity();
+    F.block<3, 3>(0, 12).diagonal().setConstant(travel);
+    F.block<3, 3>(12, 12).diagonal().setConstant(decay);
+    P_ = F * P_ * F.transpose();
+    const double uncertainty = std::min(dt, tau);
+    P_.diagonal().segment<3>(0).array() += 0.04 * uncertainty;
+    P_.diagonal().segment<3>(3).array() += 0.0025 * uncertainty;
+    P_.diagonal().segment<3>(12).array() += 0.25 * uncertainty;
+}
+
 void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce) {
     Eigen::Matrix<double, 24, 1> f_ = x_.get_f(gyro, acce);  // 调用get_f 获取 速度 角速度 加速度
     Eigen::Matrix<double, 24, 23> f_x_ = x_.df_dx(acce);
