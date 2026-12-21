@@ -77,6 +77,8 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         use_aa_ = yaml["fasterlio"]["use_aa"].as<bool>();
         // Preserve the historical default, but honor the Mid360 preset's raw IMU setting.
         const auto lio = yaml["fasterlio"];
+        tilt_weight_ = lidar_type == 3 ? lio["imu_tilt_weight"].as<double>(400.0) : 0;
+        if (!(tilt_weight_ >= 0 && tilt_weight_ <= 3000)) return false;
         p_imu_->SetUseIMUFilter(lio["imu_filter"].as<bool>(true));
         gap_guard_ = lidar_type == 3 && lio["imu_gap_guard"].as<bool>(true);
         const double max_gyro = lio["max_gyro_rad_s"].as<double>(6.0);
@@ -84,7 +86,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         if (!(max_gyro > 0 && max_acc > 0)) return false;
         p_imu_->SetMotionGuard(gap_guard_, lidar_type == 3 && lio["physical_imu_filter"].as<bool>(true),
                                max_gyro, max_acc);
-        preprocess_->sanitize_time_ = lidar_type == 3 && lio["sanitize_lidar_time"].as<bool>(true);
+        preprocess_->sanitize_time_ = lidar_type == 3 && lio["sanitize_lidar_time"].as<bool>(false);
         const auto motion_model = yaml["fasterlio"]["motion_model"].as<std::string>("inertial");
         if (motion_model != "inertial" && motion_model != "constant_velocity") {
             LOG(ERROR) << "Unknown motion_model: " << motion_model;
@@ -297,6 +299,18 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             auto old_state = kf_.GetX();
             const auto old_cov = kf_.GetP();
 
+            scan_up_.setZero();
+            if (tilt_weight_ > 0 && !measures_.imu_.empty()) {
+                const auto& sample = *measures_.imu_.back();
+                const double age = lidar_end_time_ - sample.timestamp;
+                if (age >= 0 && age < 0.015 && std::abs(sample.up_body.squaredNorm() - 1.0) < 0.01) {
+                    // Rotate body up to scan end using only the last available angular velocity.
+                    const Vec3d up = SO3::exp((old_state.bg_ - sample.angular_velocity) * age) * sample.up_body;
+                    const Vec3d measured = old_state.rot_ * up;
+                    if (up_map_.isZero()) up_map_ = measured;
+                    if (measured.dot(up_map_) > 0.98) scan_up_ = up;
+                }
+            }
             kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
             state_point_ = kf_.GetX();
 
@@ -751,6 +765,17 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
         "    ObsModel (IEKF Build Jacobian)");
 
     /// 填入中位数平方误差
+    if (!scan_up_.isZero() && effect_feat_num_ >= 12) {
+        // R^T up has rank two. Yaw about gravity and all translations remain free.
+        const Vec3d predicted = s.rot_.inverse() * up_map_;
+        const Vec3d error = scan_up_ - predicted;
+        const double scale = tilt_weight_ * std::min(1.0, 0.035 / std::max(1e-9, error.norm()));
+        obs.h_x_.conservativeResize(effect_feat_num_ + 3, 12);
+        obs.h_x_.bottomRows(3).setZero();
+        obs.h_x_.block<3, 3>(effect_feat_num_, 3) = scale * SO3::hat(predicted);
+        obs.residual_.conservativeResize(effect_feat_num_ + 3);
+        obs.residual_.tail<3>() = scale * error;
+    }
     std::vector<double> res_sq2;
     for (size_t i = 0; i < cnt_pts; ++i) {
         if (point_selected_surf_[i]) {

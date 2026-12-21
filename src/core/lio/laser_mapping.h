@@ -175,6 +175,9 @@ class LaserMapping {
     double last_timestamp_lidar_ = 0;
     double last_accepted_end_ = 0;
     bool gap_guard_ = false;
+    double tilt_weight_ = 0;
+    Vec3d scan_up_ = Vec3d::Zero();
+    Vec3d up_map_ = Vec3d::Zero();
     double lidar_end_time_ = 0;
     double last_timestamp_imu_ = -1.0;
     double first_lidar_time_ = 0.0;

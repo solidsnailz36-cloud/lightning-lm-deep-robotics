@@ -105,6 +105,8 @@ bool SlamSystem::Init(const std::string& yaml_path) {
                 console::ReceivedImu();
                 IMUPtr imu = std::make_shared<IMU>();
                 imu->timestamp = ToSec(msg->header.stamp);
+                const auto& q = msg->orientation;
+                imu->SetAttitude(Quatd(q.w, q.x, q.y, q.z), msg->orientation_covariance[0]);
                 imu->linear_acceleration =
                     Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
                 imu->angular_velocity =
