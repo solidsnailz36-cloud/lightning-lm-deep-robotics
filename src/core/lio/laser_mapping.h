@@ -174,6 +174,7 @@ class LaserMapping {
     double timediff_lidar_wrt_imu_ = 0.0;
     double last_timestamp_lidar_ = 0;
     double last_accepted_end_ = 0;
+    bool gap_guard_ = false;
     double lidar_end_time_ = 0;
     double last_timestamp_imu_ = -1.0;
     double first_lidar_time_ = 0.0;

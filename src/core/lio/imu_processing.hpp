@@ -41,6 +41,21 @@ class ImuProcess {
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
     void SetOverlapDeskew(bool enabled) { overlap_deskew_ = enabled; }
+    void SetMotionGuard(bool gap_guard, bool physical, double max_gyro, double max_acc) {
+        gap_guard_ = gap_guard;
+        physical_filter_ = physical;
+        max_gyro_ = max_gyro;
+        max_acc_ = max_acc;
+    }
+    void PredictLatest(ESKF &state, double dt, const IMU &sample) const {
+        if (gap_guard_ && dt > 0.1) {
+            state.Coast(dt);
+            return;
+        }
+        const IMU clean = use_imu_filter_ && physical_filter_
+                              ? IMUFilter::LimitMotion(sample, max_gyro_, max_acc_) : sample;
+        state.Predict(dt, Q_, clean.angular_velocity, clean.linear_acceleration);
+    }
     bool UseIMUFilter() const { return use_imu_filter_; }
 
     double GetMeanAccNorm() const { return mean_acc_.norm(); }
@@ -79,6 +94,10 @@ class ImuProcess {
     bool imu_need_init_ = true;
 
     bool use_imu_filter_ = true;
+    bool gap_guard_ = false;
+    bool physical_filter_ = false;
+    double max_gyro_ = 6.0;
+    double max_acc_ = 40.0;
     IMUFilter filter_;
 };
 
@@ -182,7 +201,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** add the imu_ of the last frame-tail to the of current frame-head ***/
     auto v_imu = meas.imu_;
     v_imu.push_front(last_imu_);
-    const double &imu_end_time = v_imu.back()->timestamp;
+    const double imu_end_time = v_imu.back()->timestamp;
 
     const double &pcl_beg_time = meas.lidar_begin_time_;
     const double &pcl_end_time = meas.lidar_end_time_;
@@ -224,14 +243,44 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     if (use_imu_filter_) {
         // The carry sample is already filtered. Never feed it back into the history.
         for (size_t i = overlap_deskew_ ? 1 : 0; i < v_imu.size(); ++i) {
-            v_imu[i] = std::make_shared<IMU>(filter_.Filter(*v_imu[i]));
+            if (gap_guard_ && i > 0 && v_imu[i]->timestamp - v_imu[i-1]->timestamp > 0.1)
+                filter_ = IMUFilter();
+            const IMU clean = physical_filter_ ? IMUFilter::LimitMotion(*v_imu[i], max_gyro_, max_acc_)
+                                               : filter_.Filter(*v_imu[i]);
+            v_imu[i] = std::make_shared<IMU>(clean);
         }
     }
 
+    double cursor = anchor;
+    auto coast_to = [&](double stamp) {
+        const double duration = stamp - cursor;
+        if (duration <= 0) return;
+        const Vec3d v0 = kf_state.GetX().vel_;
+        kf_state.Coast(duration);
+        const auto &end = kf_state.GetX();
+        angvel_last_.setZero();
+        acc_s_last_ = (end.vel_ - v0) / duration;
+        imu_pose_.emplace_back(stamp - pcl_beg_time, acc_s_last_, angvel_last_, end.vel_, end.pos_, end.rot_.matrix());
+        if (overlap_deskew_)
+            motion_history_.emplace_back(cursor, acc_s_last_, angvel_last_, Vec3d::Zero(), Vec3d::Zero(), Mat3d::Identity());
+        cursor = stamp;
+        LOG(INFO) << "IMU coast seconds: " << duration;
+    };
     for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
         auto &&head = *(it_imu);
         auto &&tail = *(it_imu + 1);
 
+        if (gap_guard_) {
+            if (tail->timestamp <= cursor) continue;
+            const double sample_gap = tail->timestamp - head->timestamp;
+            if (sample_gap > 0.1) LOG(WARNING) << "get abnormal dt: " << sample_gap;
+            if (sample_gap > 0.03) {
+                coast_to(tail->timestamp);
+                gyro = tail->angular_velocity;
+                acc = tail->linear_acceleration * (G_m_s2 / mean_acc_.norm());
+                continue;
+            }
+        }
         if (tail->timestamp < last_lidar_end_time_) {
             continue;
         }
@@ -241,7 +290,10 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 
         acc_avr = acc_avr * G_m_s2 / mean_acc_.norm();  // - state_inout.ba;
 
-        if (head->timestamp < last_lidar_end_time_) {
+        if (gap_guard_) {
+            dt = tail->timestamp - cursor;
+            cursor = tail->timestamp;
+        } else if (head->timestamp < last_lidar_end_time_) {
             dt = tail->timestamp - last_lidar_end_time_;
         } else {
             dt = tail->timestamp - head->timestamp;
@@ -289,9 +341,13 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     }
 
     /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    dt = gap_guard_ ? pcl_end_time - cursor : std::abs(pcl_end_time - imu_end_time);
+    if (gap_guard_ && (dt > 0.03 || cursor == anchor)) {
+        coast_to(pcl_end_time);
+    } else if (dt > 0) {
+        kf_state.Predict(dt, Q_, gyro, acc);
+    }
+    if (gap_guard_) kf_state.SetTime(pcl_end_time);
 
     imu_state = kf_state.GetX();
     last_imu_ = v_imu.back();
@@ -348,7 +404,8 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 }
 
 inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
-    if (meas.imu_.empty()) {
+    if (meas.imu_.empty() && (imu_need_init_ || !gap_guard_)) {
+        scan.reset(new PointCloudType());
         return;
     }
 

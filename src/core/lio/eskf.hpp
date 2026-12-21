@@ -90,6 +90,7 @@ class ESKF {
     }
 
     /// IMU预测
+    void Coast(double dt);
     void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce);
 
     /// 自定义模型更新
