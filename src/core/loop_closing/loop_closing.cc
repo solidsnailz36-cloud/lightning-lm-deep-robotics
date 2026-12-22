@@ -1,5 +1,9 @@
 #include <iomanip>
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <unordered_set>
 #include <pcl/kdtree/kdtree_flann.h>
 //
 // Created by xiang on 25-4-21.
@@ -12,6 +16,7 @@
 #include "utils/pointcloud_utils.h"
 
 #include <pcl/common/transforms.h>
+#include <pcl/common/point_tests.h>
 #include <pcl/registration/ndt.h>
 
 #include "core/opti_algo/algo_select.h"
@@ -22,6 +27,15 @@
 #include "io/yaml_io.h"
 
 namespace lightning {
+
+namespace {
+bool FiniteCloud(PointCloudType& cloud) {
+    cloud.erase(std::remove_if(cloud.begin(), cloud.end(), [](const PointType& p) {
+        return !pcl::isFinite(p);
+    }), cloud.end());
+    return !cloud.empty();
+}
+}  // namespace
 
 LoopClosing::~LoopClosing() {
     if (options_.online_mode_) {
@@ -103,6 +117,8 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
         kf->SetOptPose(last_kf_->GetOptPose() * (last_kf_->GetLIOPose().inverse() * kf->GetLIOPose()));
     }
     cur_kf_ = kf;
+    arc_.push_back(last_kf_ ? arc_.back() + (kf->GetLIOPose().translation() -
+                                            last_kf_->GetLIOPose().translation()).norm() : 0.0);
     all_keyframes_.emplace_back(kf);
 
     // 检测回环候选
@@ -125,11 +141,12 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 void LoopClosing::FinishPending() {
     WaitUntilIdle();
     if (!cur_kf_ || cur_kf_ == finalized_ || !options_.finish_revisit_) return;
+    candidates_.clear();
     if (last_attempt_kf_ != cur_kf_) {
         DetectLoopCandidates(true);
         ComputeLoopCandidates();
-        PoseOptimization(true);
     }
+    PoseOptimization(true);
     finalized_ = cur_kf_;
 }
 
@@ -140,7 +157,8 @@ void LoopClosing::DetectLoopCandidates(bool final) {
     const bool cooling = !final && last_loop_kf_ && current - int(last_loop_kf_->GetID()) <= options_.loop_kf_gap_;
     const auto origin = cur_kf_->GetOptPose().translation();
     std::vector<std::pair<double, int>> nearby;
-    for (int id = 0; id <= current - std::max(1, options_.closest_id_th_); ++id) {
+    for (int id = 0; id <= current - std::max(45, options_.closest_id_th_); ++id) {
+        if (arc_[current] - arc_[id] < 100.0) break;
         const Vec3d d = all_keyframes_[id]->GetOptPose().translation() - origin;
         const double distance = d.head<2>().norm();
         if (distance >= options_.max_range_) continue;
@@ -148,16 +166,21 @@ void LoopClosing::DetectLoopCandidates(bool final) {
         nearby.emplace_back(distance, id);
     }
     std::sort(nearby.begin(), nearby.end());
+    if (nearby.size() > 2) nearby.resize(2);
+    std::optional<LoopCandidate> best;
     for (const auto& entry : nearby) {
         const int id = entry.second;
-        if (std::any_of(candidates_.begin(), candidates_.end(), [&](const LoopCandidate& c) {
-                return std::abs(int(c.idx1_) - id) <= options_.min_id_interval_;
-            })) continue;
-        candidates_.emplace_back(id, current);
-        candidates_.back().Tij_ = all_keyframes_[id]->GetOptPose().inverse() * cur_kf_->GetOptPose();
-        if (candidates_.size() == 2) break;
+        LoopCandidate candidate(id, current);
+        candidate.Tij_ = all_keyframes_[id]->GetOptPose().inverse() * cur_kf_->GetOptPose();
+        ComputeForCandidate(candidate);
+        if (candidate.ndt_score_ <= options_.ndt_score_th_ || !candidate.consistent_) continue;
+        if (!best || candidate.ndt_score_ > best->ndt_score_ ||
+            (candidate.ndt_score_ == best->ndt_score_ && candidate.overlap_ > best->overlap_)) {
+            best = candidate;
+        }
     }
-    if (!candidates_.empty()) last_attempt_kf_ = cur_kf_;
+    if (best) candidates_.push_back(*best);
+    last_attempt_kf_ = cur_kf_;
     LOG(INFO) << "Loop search " << current << " final=" << final << " cooling=" << cooling
               << " candidates=" << candidates_.size();
 }
@@ -168,7 +191,9 @@ void LoopClosing::ComputeLoopCandidates() {
     }
 
     // 执行计算
-    std::for_each(candidates_.begin(), candidates_.end(), [this](LoopCandidate& c) { ComputeForCandidate(c); });
+    std::for_each(candidates_.begin(), candidates_.end(), [this](LoopCandidate& c) {
+        if (!c.registered_) ComputeForCandidate(c);
+    });
     // 保存成功的候选
     std::vector<LoopCandidate> succ_candidates;
     for (const auto& lc : candidates_) {
@@ -187,7 +212,110 @@ void LoopClosing::ComputeLoopCandidates() {
         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
     }
 
-    candidates_.swap(succ_candidates);
+    candidates_.clear();
+    for (const auto& candidate : succ_candidates) Confirm(candidate);
+}
+
+bool LoopClosing::Compatible(const LoopCandidate& a, const LoopCandidate& b) const {
+    const int gap = std::abs(int(a.idx2_) - int(b.idx2_));
+    if (gap < 2 || gap > 40 || std::abs(int(a.idx1_) - int(b.idx1_)) > 40) return false;
+    const auto motion = [this](size_t i, size_t j) {
+        return all_keyframes_[i]->GetLIOPose().inverse() * all_keyframes_[j]->GetLIOPose();
+    };
+    const SE3 recent = motion(a.idx2_, b.idx2_);
+    if (arc_[std::max(a.idx2_, b.idx2_)] - arc_[std::min(a.idx2_, b.idx2_)] < 2.0) return false;
+    const SE3 history = motion(b.idx1_, a.idx1_);
+    const SE3 cycle = a.Tij_ * recent * b.Tij_.inverse() * history;
+    const double length = arc_[std::max(a.idx2_, b.idx2_)] - arc_[std::min(a.idx2_, b.idx2_)] +
+                          arc_[std::max(a.idx1_, b.idx1_)] - arc_[std::min(a.idx1_, b.idx1_)];
+    return cycle.translation().norm() <= std::max(1.2, 0.03 * length) &&
+           cycle.so3().log().norm() <= 3.0 * M_PI / 180.0;
+}
+
+Mat4f LoopClosing::CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source,
+                                 const Mat4f& seed) const {
+    constexpr double resolution = 0.8;
+    const auto cell = [](double x, double y) {
+        const auto ix = static_cast<int64_t>(std::floor(x / resolution));
+        const auto iy = static_cast<int64_t>(std::floor(y / resolution));
+        return (static_cast<uint64_t>(ix) << 32) | static_cast<uint32_t>(iy);
+    };
+    std::unordered_set<uint64_t> occupied;
+    occupied.reserve(target.size());
+    for (const auto& point : target) occupied.insert(cell(point.x, point.y));
+    const size_t source_stride = std::max<size_t>(1, source.size() / 1800);
+    struct Sample { double x; double y; };
+    std::vector<Sample> samples;
+    samples.reserve(source.size() / source_stride + 1);
+    for (size_t i = 0; i < source.size(); i += source_stride) samples.push_back({source[i].x, source[i].y});
+    const double seed_yaw = std::atan2(seed(1, 0), seed(0, 0));
+    const double seed_x = seed(0, 3), seed_y = seed(1, 3);
+    double best_x = seed_x, best_y = seed_y, best_yaw = seed_yaw;
+    double best_score = -1.0;
+    const auto search = [&](double center_x, double center_y, double center_yaw, double xy_radius,
+                            double xy_step, double yaw_radius, double yaw_step, double& out_x,
+                            double& out_y, double& out_yaw, double& out_score) {
+        out_score = -1.0;
+        const int xy_count = static_cast<int>(std::round(xy_radius / xy_step));
+        const int yaw_count = static_cast<int>(std::round(yaw_radius / yaw_step));
+        for (int yi = -yaw_count; yi <= yaw_count; ++yi) {
+            const double yaw = center_yaw + yi * yaw_step;
+            const double c = std::cos(yaw), s = std::sin(yaw);
+            for (int xi = -xy_count; xi <= xy_count; ++xi) {
+                for (int yj = -xy_count; yj <= xy_count; ++yj) {
+                    const double tx = center_x + xi * xy_step, ty = center_y + yj * xy_step;
+                    size_t hits = 0;
+                    for (const auto& point : samples) {
+                        if (occupied.find(cell(c * point.x - s * point.y + tx,
+                                                   s * point.x + c * point.y + ty)) != occupied.end()) ++hits;
+                    }
+                    const double score = static_cast<double>(hits) / std::max<size_t>(1, samples.size());
+                    if (score > out_score) {
+                        out_score = score; out_x = tx; out_y = ty; out_yaw = yaw;
+                    }
+                }
+            }
+        }
+    };
+    search(seed_x, seed_y, seed_yaw, 12.0, 2.0, 30.0 * M_PI / 180.0, 5.0 * M_PI / 180.0,
+           best_x, best_y, best_yaw, best_score);
+    double refined_x = best_x, refined_y = best_y, refined_yaw = best_yaw, refined_score = best_score;
+    search(best_x, best_y, best_yaw, 2.0, 0.5, 5.0 * M_PI / 180.0, 1.0 * M_PI / 180.0,
+           refined_x, refined_y, refined_yaw, refined_score);
+    Mat4f result = seed;
+    const float c = static_cast<float>(std::cos(refined_yaw));
+    const float s = static_cast<float>(std::sin(refined_yaw));
+    result(0, 0) = c; result(0, 1) = -s; result(1, 0) = s; result(1, 1) = c;
+    result(0, 3) = static_cast<float>(refined_x); result(1, 3) = static_cast<float>(refined_y);
+    return result;
+}
+
+void LoopClosing::Confirm(const LoopCandidate& candidate) {
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& other) {
+        return other.idx2_ + 40 < candidate.idx2_;
+    }), pending_.end());
+    for (auto it = edge_loops_.rbegin(); it != edge_loops_.rend(); ++it) {
+        const auto& edge = *it;
+        if (edge->Level() != 0) continue;
+        LoopCandidate active(edge->GetVertex(0)->GetId(), edge->GetVertex(1)->GetId());
+        active.Tij_ = edge->GetMeasurement();
+        if (std::abs(int(active.idx2_) - int(candidate.idx2_)) >= 2 && Compatible(active, candidate)) {
+            candidates_.push_back(candidate);
+            return;
+        }
+    }
+    auto match = pending_.end();
+    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+        if (Compatible(*it, candidate) && (match == pending_.end() || it->ndt_score_ > match->ndt_score_)) match = it;
+    }
+    if (match == pending_.end()) {
+        pending_.push_back(candidate);
+        return;
+    }
+    LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " " << candidate.idx2_;
+    candidates_.push_back(*match);
+    candidates_.push_back(candidate);
+    pending_.erase(match);
 }
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
@@ -222,7 +350,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             }
 
             CloudPtr cloud_trans(new PointCloudType);
+            if (!Twb.matrix().allFinite()) continue;
             pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
+            if (!FiniteCloud(*cloud_trans)) continue;
 
             *submap += *cloud_trans;
         }
@@ -238,8 +368,17 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
+    if (!c.Tij_.matrix().allFinite() || !kf1->GetLIOPose().matrix().allFinite() ||
+        !kf2->GetLIOPose().matrix().allFinite()) return;
     const SE3 prior = kf1->GetLIOPose() * c.Tij_;
     Mat4f Tw2 = prior.matrix().cast<float>();
+    // Same-elevation seed for large vertical discrepancies. NDT still fits all six axes.
+    if (std::abs(prior.translation().z() - kf1->GetLIOPose().translation().z()) > 3.0) {
+        Tw2(2, 3) = kf1->GetLIOPose().translation().z();
+    }
+    if (!Tw2.allFinite()) return;
+    Tw2 = CoarseAlignBEV(*submap_kf1, *submap_kf2, Tw2);
+    if (!Tw2.allFinite()) return;
 
     /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
@@ -256,7 +395,8 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         ndt.setResolution(r);
         rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
         rough_map2 = VoxelGrid(submap_kf2, std::max(0.20, r * 0.1));
-        if (rough_map1->size() < 30 || rough_map2->size() < 30) {
+        if (!FiniteCloud(*rough_map1) || !FiniteCloud(*rough_map2) ||
+            rough_map1->size() < 30 || rough_map2->size() < 30) {
             c.ndt_score_ = 0;
             return;
         }
@@ -266,7 +406,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         ndt.align(*output, Tw2);
         Tw2 = ndt.getFinalTransformation();
 
-        if (!Tw2.allFinite()) {
+        if (!Tw2.allFinite() || !FiniteCloud(*output)) {
             c.ndt_score_ = 0;
             return;
         }
@@ -275,10 +415,18 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 
     Mat4d T = Tw2.cast<double>();
     Quatd q(T.block<3, 3>(0, 0));
+    if (!std::isfinite(q.norm()) || q.norm() < 1e-8) return;
     q.normalize();
     Vec3d t = T.block<3, 1>(0, 3);
 
     c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+    c.registered_ = c.ndt_score_ > options_.ndt_score_th_;
+    const Mat3d relative_rotation = q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose();
+    const Vec3d gravity = Vec3d::UnitZ();
+    const double gravity_tilt = std::acos(std::clamp(gravity.dot(relative_rotation * gravity), -1.0, 1.0));
+    const Vec3d rotation_delta = SO3(relative_rotation).log();
+    LOG(INFO) << "DIAG_REG " << c.idx1_ << " " << c.idx2_ << " score=" << c.ndt_score_
+              << " tilt=" << gravity_tilt << " rot=" << rotation_delta.norm();
 
     if (c.ndt_score_ <= options_.ndt_score_th_) return;
     pcl::KdTreeFLANN<PointType> tree;
@@ -288,14 +436,33 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     size_t tested = 0, hits = 0;
     const size_t stride = std::max<size_t>(1, output->size() / 512);
     for (size_t n = 0; n < output->size(); n += stride) {
-        if (tree.nearestKSearch((*output)[n], 1, ids, distances) && distances[0] < 0.25) ++hits;
+        if (pcl::isFinite((*output)[n]) &&
+            tree.nearestKSearch((*output)[n], 1, ids, distances) && distances[0] < 0.25) ++hits;
         ++tested;
     }
     const double overlap = double(hits) / std::max<size_t>(1, tested);
-    const SE3 correction = prior.inverse() * SE3(q, t);
-    c.consistent_ = overlap >= options_.min_overlap_ && correction.so3().log().norm() < 0.5 &&
-                    std::abs(correction.translation().z()) < 10.0;
-    LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " " << overlap << " " << c.consistent_;
+    pcl::KdTreeFLANN<PointType> source_tree;
+    // Query both directions in the same world frame. PointXYZIT does not initialize homogeneous padding.
+    source_tree.setInputCloud(output);
+    size_t reverse_hits = 0, reverse_tested = 0;
+    const size_t reverse_stride = std::max<size_t>(1, rough_map1->size() / 512);
+    for (size_t n = 0; n < rough_map1->size(); n += reverse_stride) {
+        const auto& point = (*rough_map1)[n];
+        if (pcl::isFinite(point) &&
+            source_tree.nearestKSearch(point, 1, ids, distances) && distances[0] < 0.25) ++reverse_hits;
+        ++reverse_tested;
+    }
+    const double reverse_overlap = double(reverse_hits) / std::max<size_t>(1, reverse_tested);
+    const SE3 odom_relative = kf1->GetLIOPose().inverse() * kf2->GetLIOPose();
+    const SE3 registration_relative = kf1->GetLIOPose().inverse() * SE3(q, t);
+    const double correction = (registration_relative.translation() - odom_relative.translation()).norm();
+    const double drift = correction / std::max(arc_[c.idx2_] - arc_[c.idx1_], 1e-3);
+    const double tilt_cos = (q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose())(2, 2);
+    c.overlap_ = std::min(overlap, reverse_overlap);
+    c.consistent_ = overlap >= options_.min_overlap_ && reverse_overlap >= 0.05 &&
+                    tilt_cos >= std::cos(5.0 * M_PI / 180.0) && drift <= 0.15;
+    LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " overlap=" << overlap
+              << " reverse=" << reverse_overlap << " drift=" << drift << " accepted=" << c.consistent_;
 }
 
 void LoopClosing::AppendOdometry() {
@@ -386,11 +553,11 @@ void LoopClosing::PoseOptimization(bool final) {
             continue;
         }
 
-        if (!std::isfinite(e->Chi2()) || e->Chi2() > options_.loop_chi2_) {
+        if (final && (!std::isfinite(e->Chi2()) || e->Chi2() > options_.loop_chi2_)) {
             e->SetLevel(1);
             rejected = true;
             cnt_outliers++;
-        } else {
+        } else if (final) {
             e->SetRobustKernel(nullptr);
         }
     }

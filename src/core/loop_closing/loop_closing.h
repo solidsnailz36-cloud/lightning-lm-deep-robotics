@@ -89,6 +89,11 @@ class LoopClosing {
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
     std::vector<LoopCandidate> candidates_;
+    std::vector<double> arc_;
+    std::vector<LoopCandidate> pending_;
+    bool Compatible(const LoopCandidate& a, const LoopCandidate& b) const;
+    void Confirm(const LoopCandidate& candidate);
+    Mat4f CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source, const Mat4f& seed) const;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
 
