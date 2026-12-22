@@ -146,6 +146,25 @@ void LoopClosing::FinishPending() {
         DetectLoopCandidates(true);
         ComputeLoopCandidates();
     }
+    // At shutdown there may be no later query to corroborate a recent revisit.
+    // Use a disjoint scan window and its own odometry prior for confirmation.
+    if (candidates_.empty() && !pending_.empty() && pending_.back().idx2_ == cur_kf_->GetID()) {
+        const auto& last = pending_.back();
+        for (int back : {3, 4}) {
+            const int j = static_cast<int>(last.idx2_) - back;
+            const int i = static_cast<int>(last.idx1_);
+            if (j - i < std::max(45, options_.closest_id_th_) || arc_[j] - arc_[i] < 100.0) continue;
+            LoopCandidate check(i, j);
+            check.Tij_ = all_keyframes_[i]->GetOptPose().inverse() * all_keyframes_[j]->GetOptPose();
+            ComputeForCandidate(check);
+            if (check.consistent_ && Compatible(check, last)) {
+                candidates_.push_back(check);
+                candidates_.push_back(last);
+                pending_.pop_back();
+                break;
+            }
+        }
+    }
     PoseOptimization(true);
     finalized_ = cur_kf_;
 }
@@ -283,9 +302,8 @@ Mat4f LoopClosing::CoarseAlignBEV(const PointCloudType& target, const PointCloud
     search(best_x, best_y, best_yaw, 2.0, 0.5, 5.0 * M_PI / 180.0, 1.0 * M_PI / 180.0,
            refined_x, refined_y, refined_yaw, refined_score);
     Mat4f result = seed;
-    const float c = static_cast<float>(std::cos(refined_yaw));
-    const float s = static_cast<float>(std::sin(refined_yaw));
-    result(0, 0) = c; result(0, 1) = -s; result(1, 0) = s; result(1, 1) = c;
+    result.topLeftCorner<3, 3>() = Eigen::AngleAxisf(static_cast<float>(refined_yaw - seed_yaw),
+                                                   Eigen::Vector3f::UnitZ()) * seed.topLeftCorner<3, 3>();
     result(0, 3) = static_cast<float>(refined_x); result(1, 3) = static_cast<float>(refined_y);
     return result;
 }
@@ -377,8 +395,19 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         Tw2(2, 3) = kf1->GetLIOPose().translation().z();
     }
     if (!Tw2.allFinite()) return;
-    Tw2 = CoarseAlignBEV(*submap_kf1, *submap_kf2, Tw2);
-    if (!Tw2.allFinite()) return;
+    const Mat4f bev = CoarseAlignBEV(*submap_kf1, *submap_kf2, Tw2);
+    // Ground occupancy can give a distant, ambiguous peak. Verify the odometry seed independently.
+    LoopCandidate alternative = c;
+    RefineCandidate(c, submap_kf1, submap_kf2, Tw2);
+    if (!bev.allFinite() || (bev - Tw2).norm() < 0.01) return;
+    RefineCandidate(alternative, submap_kf1, submap_kf2, bev);
+    if (alternative.consistent_ && (!c.consistent_ || alternative.ndt_score_ > c.ndt_score_)) c = alternative;
+}
+
+void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, const CloudPtr& submap_kf2,
+                                  Mat4f Tw2) {
+    const auto& kf1 = all_keyframes_.at(c.idx1_);
+    const auto& kf2 = all_keyframes_.at(c.idx2_);
 
     /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
@@ -459,8 +488,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     const double drift = correction / std::max(arc_[c.idx2_] - arc_[c.idx1_], 1e-3);
     const double tilt_cos = (q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose())(2, 2);
     c.overlap_ = std::min(overlap, reverse_overlap);
+    const double tilt_limit = overlap >= 0.70 && reverse_overlap >= 0.15 && drift <= 0.03 ? 8.0 : 5.0;
     c.consistent_ = overlap >= options_.min_overlap_ && reverse_overlap >= 0.05 &&
-                    tilt_cos >= std::cos(5.0 * M_PI / 180.0) && drift <= 0.15;
+                    tilt_cos >= std::cos(tilt_limit * M_PI / 180.0) && drift <= 0.15;
     LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " overlap=" << overlap
               << " reverse=" << reverse_overlap << " drift=" << drift << " accepted=" << c.consistent_;
 }

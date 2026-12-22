@@ -82,6 +82,7 @@ class LaserMapping {
 
     /// 获取关键帧
     Keyframe::Ptr GetKeyframe() const { return last_kf_; }
+    bool FlushLastScan();
 
     /// 获取激光的状态
     NavState GetState() const { return state_point_; }
@@ -126,6 +127,9 @@ class LaserMapping {
 
     /// 创建关键帧
     void MakeKF();
+    void MakeKF(const CloudPtr& scan, const NavState& state);
+    CloudPtr last_updated_scan_;
+    NavState last_updated_state_;
     void UpdateIMUPrediction();
 
    private:
