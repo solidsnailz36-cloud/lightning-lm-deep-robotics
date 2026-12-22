@@ -75,6 +75,7 @@ class LoopClosing {
 
     /// 计算单个回环候选
     void ComputeForCandidate(LoopCandidate& c);
+    void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed);
 
     /// 优化位姿
     void AppendOdometry();

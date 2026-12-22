@@ -354,6 +354,10 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         UpdateIMUPrediction();
         return false;
     }
+    if (options_.is_in_slam_mode_) {
+        last_updated_scan_ = scan_undistort_;
+        last_updated_state_ = state_point_;
+    }
     /// keyframes
     if (last_kf_ == nullptr) {
         MakeKF();
@@ -393,7 +397,18 @@ void LaserMapping::UpdateIMUPrediction() {
 }
 
 void LaserMapping::MakeKF() {
-    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan_undistort_, state_point_);
+    MakeKF(scan_undistort_, state_point_);
+}
+
+bool LaserMapping::FlushLastScan() {
+    if (!last_updated_scan_ || !last_kf_ || last_updated_state_.timestamp_ <= last_kf_->GetState().timestamp_)
+        return false;
+    MakeKF(last_updated_scan_, last_updated_state_);
+    return true;
+}
+
+void LaserMapping::MakeKF(const CloudPtr& scan, const NavState& state) {
+    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan, state);
 
     if (last_kf_) {
         // LOG(INFO) << "last kf lio: " << last_kf_->GetLIOPose().translation().transpose()
@@ -406,13 +421,13 @@ void LaserMapping::MakeKF() {
         kf->SetOptPose(kf->GetLIOPose());
     }
 
-    kf->SetState(state_point_);
+    kf->SetState(state);
     console::Keyframe();
 
-    LOG(INFO) << "LIO: create kf " << kf->GetID() << ", state: " << state_point_.pos_.transpose()
+    LOG(INFO) << "LIO: create kf " << kf->GetID() << ", state: " << state.pos_.transpose()
               << ", kf opt pose: " << kf->GetOptPose().translation().transpose()
               << ", lio pose: " << kf->GetLIOPose().translation().transpose() << ", time: " << std::setprecision(14)
-              << state_point_.timestamp_;
+              << state.timestamp_;
 
     if (options_.is_in_slam_mode_) {
         all_keyframes_.emplace_back(kf);
