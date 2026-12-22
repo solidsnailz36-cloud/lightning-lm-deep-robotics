@@ -77,7 +77,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         use_aa_ = yaml["fasterlio"]["use_aa"].as<bool>();
         // Preserve the historical default, but honor the Mid360 preset's raw IMU setting.
         const auto lio = yaml["fasterlio"];
-        tilt_weight_ = lidar_type == 3 ? lio["imu_tilt_weight"].as<double>(400.0) : 0;
+        tilt_weight_ = lidar_type == 3 ? lio["imu_tilt_weight"].as<double>(0.0) : 0;
         if (!(tilt_weight_ >= 0 && tilt_weight_ <= 3000)) return false;
         p_imu_->SetUseIMUFilter(lio["imu_filter"].as<bool>(true));
         gap_guard_ = lidar_type == 3 && lio["imu_gap_guard"].as<bool>(true);
@@ -86,7 +86,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         if (!(max_gyro > 0 && max_acc > 0)) return false;
         p_imu_->SetMotionGuard(gap_guard_, lidar_type == 3 && lio["physical_imu_filter"].as<bool>(true),
                                max_gyro, max_acc);
-        preprocess_->sanitize_time_ = lidar_type == 3 && lio["sanitize_lidar_time"].as<bool>(false);
+        preprocess_->sanitize_time_ = lidar_type == 3 && lio["sanitize_lidar_time"].as<bool>(true);
         const auto motion_model = yaml["fasterlio"]["motion_model"].as<std::string>("inertial");
         if (motion_model != "inertial" && motion_model != "constant_velocity") {
             LOG(ERROR) << "Unknown motion_model: " << motion_model;
