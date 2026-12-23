@@ -38,6 +38,23 @@ class ImuProcess {
 
     void Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan);
 
+    void SetLastCorrection(const NavState &state) {
+        last_correction_ = state.timestamp_;
+        forward_ = std::clamp((state.rot_.inverse() * state.vel_).x(), -3.0, 3.0);
+    }
+    double MissingImuTime() const { return missing_imu_time_; }
+    bool Recovering(double stamp) const { return stamp < recovery_until_; }
+    void ObserveMotion(const NavState &prev, const NavState &curr) {
+        const double dt = curr.timestamp_ - prev.timestamp_;
+        if (prev.timestamp_ < sparse_until_ || dt < 0.02 || dt > 0.25) return;
+        const Vec3d omega = (prev.rot_.inverse() * curr.rot_).log() / dt;
+        const Vec3d velocity = (curr.pos_ - prev.pos_) / dt;
+        if (omega.norm() > 3.0 || velocity.norm() > 5.0) return;
+        const double gain = motion_stamp_ > prev.timestamp_ - 0.35 ? 0.65 : 1.0;
+        scan_omega_ += gain * (omega - scan_omega_);
+        scan_velocity_ += gain * (velocity - scan_velocity_);
+        motion_stamp_ = curr.timestamp_;
+    }
     bool IsIMUInited() const { return imu_need_init_ == false; }
     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
     void SetOverlapDeskew(bool enabled) { overlap_deskew_ = enabled; }
@@ -85,6 +102,14 @@ class ImuProcess {
     Vec3d t_lidar_mu_ = Vec3d ::Zero();
     Vec3d mean_acc_ = Vec3d::Zero();
     Vec3d mean_gyr_ = Vec3d::Zero();
+    double missing_imu_time_ = 0.0;
+    double sparse_until_ = -1.0;
+    double last_correction_ = -1.0;
+    double forward_ = 0.0;
+    double recovery_until_ = -1.0;
+    double motion_stamp_ = -1.0;
+    Vec3d scan_omega_ = Vec3d::Zero();
+    Vec3d scan_velocity_ = Vec3d::Zero();
     Vec3d angvel_last_ = Vec3d ::Zero();
     Vec3d acc_s_last_ = Vec3d ::Zero();
 
@@ -251,15 +276,65 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         }
     }
 
+    // A scan-derived twist is reliable only while scans arrive regularly.
+    const double scan_dt = pcl_end_time - anchor;
+    if (scan_dt > 0.25) {
+        sparse_until_ = pcl_end_time + 0.15;
+        motion_stamp_ = -1.0;
+    }
+    const bool sparse = pcl_end_time < sparse_until_;
+    const double limit = last_correction_ + 0.35;
+    const bool outage = gap_guard_ && sparse && last_correction_ >= 0 && pcl_end_time > limit;
+    if (outage) recovery_until_ = std::max(recovery_until_, pcl_end_time + 0.4);
+    auto constrain = [&](double stamp, double step) {
+        if (!outage || stamp <= limit) return;
+        const double elapsed = std::min(stamp - limit, step);
+        auto state = kf_state.GetX();
+        Vec3d body = state.rot_.inverse() * state.vel_;
+        body.x() = forward_ + (body.x() - forward_) * std::exp(-elapsed);
+        body.y() *= std::exp(-5.0 * elapsed);
+        body.z() *= std::exp(-8.0 * elapsed);
+        if (body.norm() > 3.5) body *= 3.5 / body.norm();
+        const Vec3d velocity = state.rot_ * body;
+        state.pos_ += 0.5 * elapsed * (velocity - state.vel_);
+        state.vel_ = velocity;
+        kf_state.ChangeX(state);
+    };
+    missing_imu_time_ = 0.0;
     double cursor = anchor;
-    auto coast_to = [&](double stamp) {
+    auto coast_to = [&](double stamp, double last_sample) {
         const double duration = stamp - cursor;
         if (duration <= 0) return;
-        const Vec3d v0 = kf_state.GetX().vel_;
-        kf_state.Coast(duration);
+        // Measure the full IMU gap across scan boundaries, including empty scans.
+        if (stamp - last_sample > 0.15) recovery_until_ = stamp + 1.5;
+        const bool recovering = Recovering(stamp);
+        if (recovering) missing_imu_time_ += duration;
+        if (!recovering || (sparse && !outage)) {
+            const Vec3d v0 = kf_state.GetX().vel_;
+            kf_state.Coast(duration);
+            angvel_last_.setZero();
+            acc_s_last_ = (kf_state.GetX().vel_ - v0) / duration;
+        } else {
+            if (!outage && !sparse && cursor - motion_stamp_ < 0.35) {
+                auto start = kf_state.GetX();
+                start.vel_ = scan_velocity_;
+                kf_state.ChangeX(start);
+                imu_pose_.back().vel = scan_velocity_;
+                angvel_last_ = scan_omega_;
+                const double tilt_rate = angvel_last_.head<2>().norm();
+                if (tilt_rate > 0.8) angvel_last_.head<2>() *= 0.8 / tilt_rate;
+            }
+            // Use the same body rate and world velocity for propagation and deskew.
+            acc_s_last_.setZero();
+            // Bound extrapolated turns when both sensors are silent.
+            if (outage) {
+                angvel_last_.head<2>().setZero();
+                angvel_last_.z() *= std::min(1.0, 0.12 / duration);
+            }
+            kf_state.Coast(duration, angvel_last_, outage);
+            constrain(stamp, duration);
+        }
         const auto &end = kf_state.GetX();
-        angvel_last_.setZero();
-        acc_s_last_ = (end.vel_ - v0) / duration;
         imu_pose_.emplace_back(stamp - pcl_beg_time, acc_s_last_, angvel_last_, end.vel_, end.pos_, end.rot_.matrix());
         if (overlap_deskew_)
             motion_history_.emplace_back(cursor, acc_s_last_, angvel_last_, Vec3d::Zero(), Vec3d::Zero(), Mat3d::Identity());
@@ -275,7 +350,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             const double sample_gap = tail->timestamp - head->timestamp;
             if (sample_gap > 0.1) LOG(WARNING) << "get abnormal dt: " << sample_gap;
             if (sample_gap > 0.03) {
-                coast_to(tail->timestamp);
+                coast_to(tail->timestamp, head->timestamp);
                 gyro = tail->angular_velocity;
                 acc = tail->linear_acceleration * (G_m_s2 / mean_acc_.norm());
                 continue;
@@ -318,6 +393,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
         Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
         kf_state.Predict(dt, Q_, gyro, acc);
+        constrain(cursor, dt);
 
         // LOG(INFO) << "gyro: " << gyro.transpose() << ", dt: " << dt;
 
@@ -348,7 +424,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** calculated the pos and attitude prediction at the frame-end ***/
     dt = gap_guard_ ? pcl_end_time - cursor : std::abs(pcl_end_time - imu_end_time);
     if (gap_guard_ && (dt > 0.03 || cursor == anchor)) {
-        coast_to(pcl_end_time);
+        coast_to(pcl_end_time, imu_end_time);
     } else if (dt > 0) {
         if (gap_guard_) {
             // The latest measured sample is the causal boundary value for this short remainder.
@@ -356,6 +432,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             acc = v_imu.back()->linear_acceleration * (G_m_s2 / mean_acc_.norm());
         }
         kf_state.Predict(dt, Q_, gyro, acc);
+        constrain(pcl_end_time, dt);
         if (gap_guard_) {
             const auto &end = kf_state.GetX();
             angvel_last_ = gyro - end.bg_;
