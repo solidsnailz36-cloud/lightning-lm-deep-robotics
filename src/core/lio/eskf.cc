@@ -25,6 +25,22 @@ void ESKF::Coast(double dt) {
     P_.diagonal().segment<3>(12).array() += 0.25 * uncertainty;
 }
 
+void ESKF::Coast(double dt, const Vec3d& omega, bool lidar_gap) {
+    if (dt <= 0) return;
+    const SO3 turn = SO3::exp(omega * dt);
+    x_.rot_ = x_.rot_ * turn;
+    x_.pos_ += x_.vel_ * dt;
+    x_.timestamp_ += dt;
+    CovType F = CovType::Identity();
+    F.block<3, 3>(3, 3) = turn.inverse().matrix();
+    F.block<3, 3>(0, 12).diagonal().setConstant(dt);
+    P_ = F * P_ * F.transpose();
+    P_.diagonal().segment<3>(0).array() += 0.04 * dt;
+    P_.diagonal().segment<2>(3).array() += (lidar_gap ? 0.0001 : 0.01) * dt;
+    P_(5, 5) += 0.01 * dt;
+    P_.diagonal().segment<3>(12).array() += 0.5 * dt;
+}
+
 void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce) {
     Eigen::Matrix<double, 24, 1> f_ = x_.get_f(gyro, acce);  // 调用get_f 获取 速度 角速度 加速度
     Eigen::Matrix<double, 24, 23> f_x_ = x_.df_dx(acce);

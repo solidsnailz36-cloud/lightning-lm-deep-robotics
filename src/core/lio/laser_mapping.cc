@@ -1,3 +1,4 @@
+#include <chrono>
 #include <pcl/common/transforms.h>
 #include <yaml-cpp/yaml.h>
 #include <fstream>
@@ -243,7 +244,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         return true;
     }
 
-    if (enable_skip_lidar_) {
+    const bool recovering = p_imu_->Recovering(lidar_end_time_);
+    if (enable_skip_lidar_ && !recovering) {
         skip_lidar_cnt_++;
         skip_lidar_cnt_ = skip_lidar_cnt_ % skip_lidar_num_;
 
@@ -285,6 +287,105 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         cur_pts = scan_down_body_->size();
     }
 
+    const double gap = recovering && last_updated_scan_ ? lidar_end_time_ - last_updated_state_.timestamp_ : 0.0;
+    const double missing = p_imu_->MissingImuTime();
+    const bool blind_turn = gap > 0.0 && missing > 0.08;
+    if (gap >= 0.8 || blind_turn) {
+        const auto started = std::chrono::steady_clock::now();
+        const bool short_gap = gap < 0.8;
+        const int stride = short_gap ? std::max(1, (cur_pts + 127) / 128) : std::max(1, cur_pts / 256);
+        auto seed = kf_.GetX();
+        const auto score = [&](const NavState& pose) {
+            const Mat3f rot = (pose.rot_ * pose.offset_R_lidar_).matrix().cast<float>();
+            const Vec3f pos = (pose.rot_ * pose.offset_t_lidar_ + pose.pos_).cast<float>();
+            double sum = 0;
+            PointType q{};
+            PointVector neighbors;
+            for (int i = 0; i < cur_pts; i += stride) {
+                q.getVector3fMap() = rot * scan_down_body_->points[i].getVector3fMap() + pos;
+                if (q.getVector3fMap().allFinite() && ivox_->GetClosestPoint(q, neighbors, 1, 0.4)) {
+                    const float d2 = (q.getVector3fMap() - neighbors.front().getVector3fMap()).squaredNorm();
+                    sum += std::max(0.0f, 1.0f - d2 / 0.16f);
+                }
+            }
+            return sum;
+        };
+        const double initial = score(seed);
+        double best = initial;
+        auto consider = [&](const NavState& trial) {
+            const double quality = score(trial);
+            if (quality > best) {
+                best = quality;
+                seed = trial;
+            }
+        };
+        if (short_gap) {
+            const int samples = (cur_pts + stride - 1) / stride;
+            const bool search = initial < 0.50 * samples;
+            double applied_deg = 0.0;
+            if (search) {
+                const auto sweep = [&](double degrees, int steps) {
+                    const auto center = seed;
+                    for (int k = -steps; k <= steps; ++k) {
+                        if (k == 0) continue;
+                        auto trial = center;
+                        trial.rot_ = SO3::exp(Vec3d(0, 0, k * degrees * M_PI / 180.0)) * center.rot_;
+                        consider(trial);
+                    }
+                };
+                sweep(6.0, 3);
+                sweep(2.0, 2);
+                if (best > std::max(0.15 * samples, initial * 1.30)) {
+                    applied_deg = (seed.rot_ * kf_.GetX().rot_.inverse()).log().z() * 180.0 / M_PI;
+                    kf_.ChangeX(seed);
+                }
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            LOG(INFO) << "DIAG_YAW " << int(search) << " "
+                      << std::chrono::duration<double, std::milli>(elapsed).count() << " " << initial << " " << best
+                      << " " << applied_deg << " " << std::setprecision(16) << lidar_end_time_;
+        } else {
+            // A turn during a joint outage may put distant returns outside the local voxel neighborhood.
+            if (blind_turn) {
+                const auto center = seed;
+                const int steps = std::clamp(static_cast<int>(std::ceil(missing * 20)), 3, 12);
+                for (int k = -steps; k <= steps; ++k) {
+                    auto trial = center;
+                    trial.rot_ = SO3::exp(Vec3d(0, 0, k * 0.05)) * center.rot_;
+                    consider(trial);
+                }
+            }
+            auto alternate = seed;
+            alternate.pos_ = last_updated_state_.pos_ + last_updated_state_.vel_ * gap;
+            consider(alternate);
+            alternate.pos_.z() = last_updated_state_.pos_.z();
+            consider(alternate);
+            for (double step : {0.6, 0.25, 0.1}) {
+                const auto center = seed;
+                for (int i = -3; i <= 3; ++i) {
+                    for (int j = -1; j <= 1; ++j) {
+                        auto trial = center;
+                        trial.pos_ += center.rot_ * Vec3d(i * step, j * step, 0);
+                        consider(trial);
+                    }
+                }
+                const auto translated = seed;
+                for (int i = -2; i <= 2; ++i) {
+                    for (int j = -1; j <= 1; ++j) {
+                        auto trial = translated;
+                        trial.pos_.z() += j * step;
+                        trial.rot_ = SO3::exp(Vec3d(0, 0, i * step * 0.12)) * translated.rot_;
+                        consider(trial);
+                    }
+                }
+            }
+            if (best > std::max(20.0, initial * 1.15)) kf_.ChangeX(seed);
+            auto prior = kf_.GetP();
+            prior.diagonal().segment<3>(0).array() += 0.04 * std::min(gap * gap, 25.0);
+            prior.diagonal().segment<3>(12).array() += 0.1 * std::min(gap, 5.0);
+            kf_.ChangeP(prior);
+        }
+    }
     bool rejected = false;
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
@@ -298,6 +399,15 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
             auto old_state = kf_.GetX();
             const auto old_cov = kf_.GetP();
+            if (recovering) {
+                // Decouple biases from LiDAR innovations during inertial gaps.
+                auto prior = old_cov;
+                prior.block<6, 15>(15, 0).setZero();
+                prior.block<15, 6>(0, 15).setZero();
+                prior.block<6, 2>(15, 21).setZero();
+                prior.block<2, 6>(21, 15).setZero();
+                kf_.ChangeP(prior);
+            }
 
             scan_up_.setZero();
             if (tilt_weight_ > 0 && !measures_.imu_.empty()) {
@@ -314,7 +424,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
             state_point_ = kf_.GetX();
 
-            if (gap_guard_ && (effect_feat_num_ < 12 || !state_point_.ToState().allFinite() ||
+            if (gap_guard_ && (effect_feat_num_ < (gap >= 0.8 ? std::clamp(cur_pts / 10, 12, 200) : 12) || !state_point_.ToState().allFinite() ||
                                !kf_.GetP().allFinite() || (state_point_.pos_ - old_state.pos_).norm() > 2.0 ||
                                (state_point_.rot_.inverse() * old_state.rot_).log().norm() > 0.6)) {
                 rejected = true;
@@ -332,6 +442,10 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
                 LOG(INFO) << "set state as prediction";
             }
 
+            LOG(INFO) << "DIAG_FRAME " << std::setprecision(16) << lidar_end_time_ << " "
+                      << std::setprecision(8) << old_state.pos_.transpose() << " " << old_state.vel_.transpose()
+                      << " " << state_point_.pos_.transpose() << " " << state_point_.vel_.transpose()
+                      << " " << effect_feat_num_ << " " << recovering << " " << rejected;
             SE3 delta = old_state.GetPose().inverse() * state_point_.GetPose();
             LOG(INFO) << "delta norm: " << delta.translation().norm() << ", " << delta.so3().log().norm() * 180 / M_PI;
 
@@ -355,6 +469,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         return false;
     }
     if (options_.is_in_slam_mode_) {
+        p_imu_->SetLastCorrection(state_point_);
+        if (last_updated_scan_ && effect_feat_num_ >= 200) p_imu_->ObserveMotion(last_updated_state_, state_point_);
         last_updated_scan_ = scan_undistort_;
         last_updated_state_ = state_point_;
     }
