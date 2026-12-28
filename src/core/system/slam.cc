@@ -16,6 +16,8 @@
 
 #include <yaml-cpp/yaml.h>
 #include <chrono>
+#include <atomic>
+#include <thread>
 #include <filesystem>
 #include <opencv2/opencv.hpp>
 
@@ -24,7 +26,9 @@ namespace lightning {
 SlamSystem::SlamSystem(lightning::SlamSystem::Options options) : options_(options) {}
 
 bool SlamSystem::Init(const std::string& yaml_path) {
-    lio_ = std::make_shared<LaserMapping>();
+    LaserMapping::Options lio_options;
+    lio_options.online_mode_ = options_.online_mode_;
+    lio_ = std::make_shared<LaserMapping>(lio_options);
     if (!lio_->Init(yaml_path)) {
         LOG(ERROR) << "failed to init lio module";
         return false;
@@ -96,41 +100,62 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         livox_topic_ = yaml["common"]["livox_lidar_topic"].as<std::string>();
 
         auto imu_qos = rclcpp::QoS(rclcpp::KeepLast(1000));
-        auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(16));
+        auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(64));
         const auto reliability = yaml["common"]["sensor_qos"].as<std::string>("best_effort");
         if (reliability == "best_effort") { imu_qos.best_effort(); lidar_qos.best_effort(); }
         else if (reliability != "reliable") throw std::invalid_argument("sensor_qos must be reliable or best_effort");
 
+        // The LiDAR callback reports counters from both executors.
+        struct LossStats {
+            int64_t lidar = 0;
+            std::atomic<int64_t> imu{0};
+            std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+            void Report() const {
+                LOG(INFO) << "DIAG_QOS lidar_lost=" << lidar << " imu_lost=" << imu.load();
+            }
+            ~LossStats() { Report(); }
+        };
+        auto losses = std::make_shared<LossStats>();
+        rclcpp::SubscriptionOptions imu_options, lidar_options;
+        lidar_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+        lidar_options.callback_group = lidar_group_;
+        imu_options.event_callbacks.message_lost_callback = [losses](rclcpp::QOSMessageLostInfo& event) {
+            losses->imu += event.total_count_change;
+        };
+        lidar_options.event_callbacks.message_lost_callback = [losses](rclcpp::QOSMessageLostInfo& event) {
+            losses->lidar += event.total_count_change;
+        };
         imu_sub_ = node_->create_subscription<sensor_msgs::msg::Imu>(
-            imu_topic_, imu_qos, [this](sensor_msgs::msg::Imu::SharedPtr msg) {
-                const auto arrival = std::chrono::steady_clock::now();
+            imu_topic_, imu_qos, [this](sensor_msgs::msg::Imu::ConstSharedPtr msg) {
                 console::ReceivedImu();
-                IMUPtr imu = std::make_shared<IMU>();
-                imu->timestamp = ToSec(msg->header.stamp);
-                const auto& q = msg->orientation;
-                imu->SetAttitude(Quatd(q.w, q.x, q.y, q.z), msg->orientation_covariance[0]);
-                imu->linear_acceleration =
-                    Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
-                imu->angular_velocity =
-                    Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
-
-                sensor_queue_.AddMessage([this, imu, arrival]() {
-                    const auto delay = std::chrono::steady_clock::now() - arrival;
-                    LOG(INFO) << "Queue us Imu " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
+                sensor_queue_.AddMessage([this, msg]() {
+                    IMUPtr imu = std::make_shared<IMU>();
+                    imu->timestamp = ToSec(msg->header.stamp);
+                    const auto& q = msg->orientation;
+                    imu->SetAttitude(Quatd(q.w, q.x, q.y, q.z), msg->orientation_covariance[0]);
+                    imu->linear_acceleration =
+                        Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+                    imu->angular_velocity =
+                        Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
                     ProcessIMU(imu);
-                }, sizeof(IMU) + 128);
-            });
+                }, sizeof(*msg) + msg->header.frame_id.size() + 128);
+            }, imu_options);
 
         cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
-            cloud_topic_, lidar_qos, [this](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
+            cloud_topic_, lidar_qos, [this, losses](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
+                std::lock_guard<std::mutex> lock(lidar_save_mutex_);
                 const auto arrival = std::chrono::steady_clock::now();
                 console::ReceivedLidar();
+                if (arrival - losses->last >= std::chrono::seconds(100)) {
+                    losses->last = arrival;
+                    losses->Report();
+                }
                 sensor_queue_.AddMessage([this, cloud, arrival]() {
                     const auto delay = std::chrono::steady_clock::now() - arrival;
                     LOG(INFO) << "Queue us Lidar " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
                     ProcessLidar(cloud);
                 }, cloud->data.size() + sizeof(*cloud) + 256);
-            });
+            }, lidar_options);
 
         livox_sub_ = node_->create_subscription<livox_ros_driver2::msg::CustomMsg>(
             livox_topic_, lidar_qos, [this](livox_ros_driver2::msg::CustomMsg ::SharedPtr cloud) {
@@ -146,7 +171,11 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 
         savemap_service_ = node_->create_service<SaveMapService>(
             "lightning/save_map", [this](SaveMapService::Request::SharedPtr req,
-                                         SaveMapService::Response::SharedPtr res) { SaveMap(req, res); });
+                                         SaveMapService::Response::SharedPtr res) {
+                // Keep LiDAR enqueue excluded throughout the queue drain and snapshot.
+                std::lock_guard<std::mutex> lock(lidar_save_mutex_);
+                SaveMap(req, res);
+            });
 
         sensor_queue_.SetName("sensor input");
         sensor_queue_.SetMaxSize(4096);
@@ -375,7 +404,18 @@ void SlamSystem::HandleLidarResult(bool updated) {
 
 void SlamSystem::Spin() {
     if (options_.online_mode_ && node_ != nullptr) {
-        spin(node_);
+        rclcpp::executors::SingleThreadedExecutor lidar_executor;
+        lidar_executor.add_callback_group(lidar_group_, node_->get_node_base_interface());
+        std::thread lidar_thread([&] { lidar_executor.spin(); });
+        try {
+            spin(node_);
+        } catch (...) {
+            lidar_executor.cancel();
+            lidar_thread.join();
+            throw;
+        }
+        lidar_executor.cancel();
+        lidar_thread.join();
     }
 }
 

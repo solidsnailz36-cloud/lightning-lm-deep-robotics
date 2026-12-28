@@ -155,7 +155,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
 LaserMapping::LaserMapping(Options options) : options_(options) {
     preprocess_.reset(new PointCloudPreprocess());
-    p_imu_.reset(new ImuProcess());
+    p_imu_.reset(new ImuProcess(options_.online_mode_));
 }
 
 void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {

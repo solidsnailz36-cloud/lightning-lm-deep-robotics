@@ -74,12 +74,25 @@ class LoopClosing {
     void ComputeLoopCandidates();
 
     /// 计算单个回环候选
-    void ComputeForCandidate(LoopCandidate& c);
-    void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed);
+    struct Rescue {
+        LoopCandidate edge;
+        size_t anchor;
+        double reverse = 0, raw_deg = 0, opt_deg = 0;
+    };
+    struct CycleError {
+        double trans = 0, deg = 0;
+    };
+    std::vector<int> anchors_;
+    std::vector<Rescue> rescue_pending_;
+    bool TryRescue();
+    bool SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle);
+    void ComputeForCandidate(LoopCandidate& c, bool prior_only = false, Rescue* rescue = nullptr);
+    void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed, Rescue* rescue = nullptr);
 
     /// 优化位姿
     void AppendOdometry();
-    void PoseOptimization(bool final = false);
+    bool PoseOptimization(bool final = false, const std::vector<Rescue>* batch = nullptr,
+                          const CycleError* cycle = nullptr);
     Keyframe::Ptr finalized_;
 
     Options options_;
@@ -92,7 +105,7 @@ class LoopClosing {
     std::vector<LoopCandidate> candidates_;
     std::vector<double> arc_;
     std::vector<LoopCandidate> pending_;
-    bool Compatible(const LoopCandidate& a, const LoopCandidate& b) const;
+    bool Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error = nullptr) const;
     void Confirm(const LoopCandidate& candidate);
     Mat4f CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source, const Mat4f& seed) const;
 
