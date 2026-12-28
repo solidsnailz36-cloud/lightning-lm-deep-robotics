@@ -35,6 +35,7 @@ class LaserMapping {
     struct Options {
         Options() {}
 
+        bool online_mode_ = true;  // Whether input arrives in real time.
         bool is_in_slam_mode_ = true;  // 是否在slam模式下
 
         /// 关键帧阈值

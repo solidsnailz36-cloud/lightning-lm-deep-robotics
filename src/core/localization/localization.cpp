@@ -40,6 +40,7 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     /// lidar odom前端
     LaserMapping::Options opt_lio;
     opt_lio.is_in_slam_mode_ = false;
+    opt_lio.online_mode_ = options_.online_mode_;
 
     lio_ = std::make_shared<LaserMapping>(opt_lio);
     if (!lio_->Init(yaml_path)) {

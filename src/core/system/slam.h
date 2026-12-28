@@ -7,6 +7,7 @@
 #define LIGHTNING_SLAM_H
 
 #include <rclcpp/rclcpp.hpp>
+#include <mutex>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <string>
@@ -108,6 +109,8 @@ class SlamSystem {
 
     /// 实时模式下的ros2 node, subscribers
     rclcpp::Node::SharedPtr node_;
+    rclcpp::CallbackGroup::SharedPtr lidar_group_;
+    std::mutex lidar_save_mutex_;
     std::shared_ptr<OnlineVisualization> rviz_;
     std::string imu_topic_;
     std::string cloud_topic_;

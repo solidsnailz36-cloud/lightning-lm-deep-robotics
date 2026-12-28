@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include <iomanip>
 #include <algorithm>
 #include <cmath>
@@ -92,7 +93,11 @@ void LoopClosing::Init(const std::string yaml_path) {
 
     if (options_.online_mode_) {
         LOG(INFO) << "loop closing module is running in online mode";
-        kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) { HandleKF(kf); });
+        kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) {
+            static thread_local const int priority = ::nice(5);
+            (void)priority;
+            HandleKF(kf);
+        });
         kf_thread_.SetName("handle loop closure");
         kf_thread_.SetMaxSize(std::numeric_limits<size_t>::max());
         kf_thread_.Start();
@@ -133,7 +138,7 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 
     // 位姿图优化
     AppendOdometry();
-    PoseOptimization();
+    if (!options_.online_mode_ || !candidates_.empty() || anchors_.empty() || !TryRescue()) PoseOptimization();
 
     last_kf_ = kf;
 }
@@ -171,6 +176,7 @@ void LoopClosing::FinishPending() {
 
 void LoopClosing::DetectLoopCandidates(bool final) {
     candidates_.clear();
+    anchors_.clear();
     const int current = cur_kf_->GetID();
     if (!final && last_attempt_kf_ && current - int(last_attempt_kf_->GetID()) < options_.loop_retry_kf_gap_) return;
     const bool cooling = !final && last_loop_kf_ && current - int(last_loop_kf_->GetID()) <= options_.loop_kf_gap_;
@@ -185,20 +191,39 @@ void LoopClosing::DetectLoopCandidates(bool final) {
         nearby.emplace_back(distance, id);
     }
     std::sort(nearby.begin(), nearby.end());
-    if (nearby.size() > 2) nearby.resize(2);
+    const size_t limit = options_.online_mode_ ? 8 : 2;
+    if (options_.online_mode_ && !final && nearby.size() > limit &&
+        std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
+        for (size_t k = limit; k < nearby.size() && anchors_.size() < 3; ++k) {
+            const int id = nearby[k].second;
+            if (std::any_of(nearby.begin(), nearby.begin() + limit,
+                            [id](const auto& p) { return std::abs(p.second - id) < 6; })) continue;
+            if (std::none_of(anchors_.begin(), anchors_.end(), [id](int a) { return std::abs(a - id) < 6; })) {
+                anchors_.push_back(id);
+            }
+        }
+    }
+    if (nearby.size() > limit) nearby.resize(limit);
+    size_t best_rank = 0;
     std::optional<LoopCandidate> best;
-    for (const auto& entry : nearby) {
-        const int id = entry.second;
+    for (size_t rank = 0; rank < nearby.size(); ++rank) {
+        const int id = nearby[rank].second;
         LoopCandidate candidate(id, current);
         candidate.Tij_ = all_keyframes_[id]->GetOptPose().inverse() * cur_kf_->GetOptPose();
-        ComputeForCandidate(candidate);
+        ComputeForCandidate(candidate, options_.online_mode_ && rank >= 2);
         if (candidate.ndt_score_ <= options_.ndt_score_th_ || !candidate.consistent_) continue;
         if (!best || candidate.ndt_score_ > best->ndt_score_ ||
             (candidate.ndt_score_ == best->ndt_score_ && candidate.overlap_ > best->overlap_)) {
             best = candidate;
+            best_rank = rank + 1;
         }
     }
-    if (best) candidates_.push_back(*best);
+    if (best) {
+        candidates_.push_back(*best);
+        if (options_.online_mode_) {
+            LOG(INFO) << "DIAG_RANK " << best->idx1_ << " " << current << " " << best_rank;
+        }
+    }
     last_attempt_kf_ = cur_kf_;
     LOG(INFO) << "Loop search " << current << " final=" << final << " cooling=" << cooling
               << " candidates=" << candidates_.size();
@@ -235,7 +260,7 @@ void LoopClosing::ComputeLoopCandidates() {
     for (const auto& candidate : succ_candidates) Confirm(candidate);
 }
 
-bool LoopClosing::Compatible(const LoopCandidate& a, const LoopCandidate& b) const {
+bool LoopClosing::Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error) const {
     const int gap = std::abs(int(a.idx2_) - int(b.idx2_));
     if (gap < 2 || gap > 40 || std::abs(int(a.idx1_) - int(b.idx1_)) > 40) return false;
     const auto motion = [this](size_t i, size_t j) {
@@ -247,8 +272,28 @@ bool LoopClosing::Compatible(const LoopCandidate& a, const LoopCandidate& b) con
     const SE3 cycle = a.Tij_ * recent * b.Tij_.inverse() * history;
     const double length = arc_[std::max(a.idx2_, b.idx2_)] - arc_[std::min(a.idx2_, b.idx2_)] +
                           arc_[std::max(a.idx1_, b.idx1_)] - arc_[std::min(a.idx1_, b.idx1_)];
-    return cycle.translation().norm() <= std::max(1.2, 0.03 * length) &&
-           cycle.so3().log().norm() <= 3.0 * M_PI / 180.0;
+    const bool compatible = cycle.translation().norm() <= std::max(1.2, 0.03 * length) &&
+                            cycle.so3().log().norm() <= 3.0 * M_PI / 180.0;
+    if (compatible && error) {
+        error->trans = cycle.translation().norm();
+        error->deg = cycle.so3().log().norm() * 180.0 / M_PI;
+    }
+    if (compatible && options_.online_mode_ &&
+        std::none_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
+        if (a.forward_overlap_ < 0.70 || b.forward_overlap_ < 0.70) {
+            LOG(INFO) << "init_cov70 reject " << a.idx2_ << " " << b.idx2_;
+            return false;
+        }
+        const auto raw_angle = [&](const LoopCandidate& c) {
+            return (c.Tij_.inverse() * motion(c.idx1_, c.idx2_)).so3().log().norm();
+        };
+        constexpr double limit = 20.0 * M_PI / 180.0;
+        if (raw_angle(a) > limit || raw_angle(b) > limit) {
+            LOG(INFO) << "init_rot20 reject " << a.idx2_ << " " << b.idx2_;
+            return false;
+        }
+    }
+    return compatible;
 }
 
 Mat4f LoopClosing::CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source,
@@ -324,7 +369,17 @@ void LoopClosing::Confirm(const LoopCandidate& candidate) {
     }
     auto match = pending_.end();
     for (auto it = pending_.begin(); it != pending_.end(); ++it) {
-        if (Compatible(*it, candidate) && (match == pending_.end() || it->ndt_score_ > match->ndt_score_)) match = it;
+        if (!Compatible(*it, candidate)) continue;
+        constexpr double min_reverse = 0.15;
+        // Below this threshold the minimum is the reverse overlap only if forward clears it.
+        if (options_.online_mode_ && it->forward_overlap_ >= min_reverse && candidate.forward_overlap_ >= min_reverse &&
+            it->overlap_ < min_reverse && candidate.overlap_ < min_reverse &&
+            std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
+            LOG(INFO) << "PCM defer " << it->idx1_ << "->" << it->idx2_ << " " << candidate.idx1_ << "->"
+                      << candidate.idx2_ << " reverse=" << std::setprecision(17) << it->overlap_ << "/" << candidate.overlap_;
+            continue;
+        }
+        if (match == pending_.end() || it->ndt_score_ > match->ndt_score_) match = it;
     }
     if (match == pending_.end()) {
         pending_.push_back(candidate);
@@ -336,8 +391,69 @@ void LoopClosing::Confirm(const LoopCandidate& candidate) {
     pending_.erase(match);
 }
 
-void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
-    LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
+bool LoopClosing::SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle) {
+    for (const auto& r : batch) candidates_.push_back(r.edge);
+    const bool accepted = PoseOptimization(false, &batch, &cycle);
+    candidates_.clear();
+    if (!accepted) return false;
+    const auto used = [&](size_t j) {
+        return std::any_of(batch.begin(), batch.end(), [j](const Rescue& r) { return r.edge.idx2_ == j; });
+    };
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& c) {
+        return used(c.idx2_);
+    }), pending_.end());
+    rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
+        return used(r.edge.idx2_);
+    }), rescue_pending_.end());
+    return true;
+}
+
+bool LoopClosing::TryRescue() {
+    const auto j = cur_kf_->GetID();
+    // A regular pending match may already have consumed an older rescue query.
+    rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
+        return r.edge.idx2_ + 40 < j || std::any_of(edge_loops_.begin(), edge_loops_.end(), [&](const auto& e) {
+            return e->Level() == 0 && e->GetVertex(1)->GetId() == r.edge.idx2_;
+        });
+    }), rescue_pending_.end());
+    std::optional<Rescue> best;
+    for (size_t k = 0; k < anchors_.size(); ++k) {
+        const auto i = anchors_[k];
+        Rescue r{LoopCandidate(i, j), k};
+        auto& c = r.edge;
+        c.Tij_ = all_keyframes_[i]->GetOptPose().inverse() * cur_kf_->GetOptPose();
+        ComputeForCandidate(c, false, &r);
+        if (!c.consistent_ || !(c.ndt_score_ > options_.ndt_score_th_)) continue;
+        LOG(INFO) << "RESCUE gate " << i << "->" << j << " anchor_idx=" << k << " score=" << c.ndt_score_
+                  << " cov=" << c.forward_overlap_ << "/" << r.reverse << " Tij=" << c.Tij_.translation().norm()
+                  << " rot_raw=" << r.raw_deg << " rot_opt=" << r.opt_deg;
+        CycleError cycle;
+        bool direct = false;
+        for (const auto& e : edge_loops_) {
+            if (e->Level() != 0) continue;
+            LoopCandidate active(e->GetVertex(0)->GetId(), e->GetVertex(1)->GetId());
+            active.Tij_ = e->GetMeasurement();
+            if (Compatible(active, c, &cycle)) {
+                direct = true;
+                break;
+            }
+        }
+        if (direct && SolveRescue({r}, cycle)) return true;
+        if (!best || c.ndt_score_ > best->edge.ndt_score_) best = r;
+    }
+    if (!best) return false;
+    CycleError cycle;
+    for (const auto& prev : rescue_pending_) {
+        if (Compatible(prev.edge, best->edge, &cycle) && cycle.trans <= 1.5) {
+            return SolveRescue({prev, *best}, cycle);
+        }
+    }
+    rescue_pending_.push_back(*best);
+    return false;
+}
+
+void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, bool prior_only, Rescue* rescue) {
+    if (!rescue) LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
     const int history_end = int(c.idx2_) - std::max(4, options_.closest_id_th_ / 2);
     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
 
@@ -394,8 +510,18 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     if (std::abs(prior.translation().z() - kf1->GetLIOPose().translation().z()) > 3.0) {
         Tw2(2, 3) = kf1->GetLIOPose().translation().z();
     }
+    // Map the optimized query orientation into the raw target submap, centered at the anchor.
+    if (rescue) Tw2.block<3, 1>(0, 3) = kf1->GetLIOPose().translation().cast<float>();
     if (!Tw2.allFinite()) return;
+    if (prior_only) {
+        RefineCandidate(c, submap_kf1, submap_kf2, Tw2);
+        return;
+    }
     const Mat4f bev = CoarseAlignBEV(*submap_kf1, *submap_kf2, Tw2);
+    if (rescue) {
+        if (bev.allFinite()) RefineCandidate(c, submap_kf1, submap_kf2, bev, rescue);
+        return;
+    }
     // Ground occupancy can give a distant, ambiguous peak. Verify the odometry seed independently.
     LoopCandidate alternative = c;
     RefineCandidate(c, submap_kf1, submap_kf2, Tw2);
@@ -405,7 +531,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
 }
 
 void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, const CloudPtr& submap_kf2,
-                                  Mat4f Tw2) {
+                                  Mat4f Tw2, Rescue* rescue) {
     const auto& kf1 = all_keyframes_.at(c.idx1_);
     const auto& kf2 = all_keyframes_.at(c.idx2_);
 
@@ -454,7 +580,7 @@ void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, 
     const Vec3d gravity = Vec3d::UnitZ();
     const double gravity_tilt = std::acos(std::clamp(gravity.dot(relative_rotation * gravity), -1.0, 1.0));
     const Vec3d rotation_delta = SO3(relative_rotation).log();
-    LOG(INFO) << "DIAG_REG " << c.idx1_ << " " << c.idx2_ << " score=" << c.ndt_score_
+    if (!rescue) LOG(INFO) << "DIAG_REG " << c.idx1_ << " " << c.idx2_ << " score=" << c.ndt_score_
               << " tilt=" << gravity_tilt << " rot=" << rotation_delta.norm();
 
     if (c.ndt_score_ <= options_.ndt_score_th_) return;
@@ -491,7 +617,23 @@ void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, 
     const double tilt_limit = overlap >= 0.70 && reverse_overlap >= 0.15 && drift <= 0.03 ? 8.0 : 5.0;
     c.consistent_ = overlap >= options_.min_overlap_ && reverse_overlap >= 0.05 &&
                     tilt_cos >= std::cos(tilt_limit * M_PI / 180.0) && drift <= 0.15;
-    LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " overlap=" << overlap
+    if (options_.online_mode_) {
+        c.forward_overlap_ = overlap;
+        const SE3 opt = kf1->GetOptPose().inverse() * kf2->GetOptPose();
+        constexpr double limit = 25.0 * M_PI / 180.0;
+        c.consistent_ = c.consistent_ && c.Tij_.translation().norm() <= 18.0 &&
+                        (c.Tij_.inverse() * odom_relative).so3().log().norm() <= limit &&
+                        (c.Tij_.inverse() * opt).so3().log().norm() <= limit;
+        if (rescue) {
+            rescue->reverse = reverse_overlap;
+            rescue->raw_deg = rotation_delta.norm() * 180.0 / M_PI;
+            rescue->opt_deg = (c.Tij_.inverse() * opt).so3().log().norm() * 180.0 / M_PI;
+        } else if (!c.consistent_) {
+            LOG(INFO) << "DIAG_REJECT " << c.idx1_ << " " << c.idx2_ << " tij=" << c.Tij_.translation().norm()
+                      << " opt_deg=" << (c.Tij_.inverse() * opt).so3().log().norm() * 180.0 / M_PI;
+        }
+    }
+    if (!rescue) LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " overlap=" << overlap
               << " reverse=" << reverse_overlap << " drift=" << drift << " accepted=" << c.consistent_;
 }
 
@@ -532,7 +674,7 @@ void LoopClosing::AppendOdometry() {
 
 }
 
-void LoopClosing::PoseOptimization(bool final) {
+bool LoopClosing::PoseOptimization(bool final, const std::vector<Rescue>* batch, const CycleError* cycle) {
     for (auto& c : candidates_) {
         auto e = std::make_shared<miao::EdgeSE3>();
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
@@ -549,13 +691,13 @@ void LoopClosing::PoseOptimization(bool final) {
     }
 
     if (optimizer_->GetEdges().empty()) {
-        return;
+        return false;
     }
 
     // Odometry-only vertices already start at the relative-pose solution.
     if (candidates_.empty() && !options_.with_height_ &&
         (options_.on_demand_ || !options_.optimize_on_every_keyframe_) && (!final || edge_loops_.empty())) {
-        return;
+        return false;
     }
 
     const auto started = std::chrono::steady_clock::now();
@@ -566,6 +708,53 @@ void LoopClosing::PoseOptimization(bool final) {
     before_solve.reserve(kf_vert_.size());
     for (const auto& vertex : kf_vert_) before_solve.push_back(vertex->Estimate());
     optimizer_->Optimize(20);
+    bool online_resolved = false;
+    if (options_.online_mode_ && !final && !candidates_.empty()) {
+        const size_t first = edge_loops_.size() - candidates_.size();
+        if (batch) {
+            bool rollback = false;
+            for (size_t k = first; k < edge_loops_.size(); ++k) {
+                const double chi = edge_loops_[k]->Chi2();
+                if (!std::isfinite(chi) || chi > 12.592) rollback = true;
+            }
+            for (size_t k = 0; k < batch->size(); ++k) {
+                const auto& r = (*batch)[k];
+                const auto& c = r.edge;
+                LOG(INFO) << "RESCUE solve " << c.idx1_ << "->" << c.idx2_ << " anchor_idx=" << r.anchor
+                          << " path=" << batch->size() << " score=" << c.ndt_score_
+                          << " cov=" << c.forward_overlap_ << "/" << r.reverse << " Tij=" << c.Tij_.translation().norm()
+                          << " rot_raw=" << r.raw_deg << " rot_opt=" << r.opt_deg
+                          << " cycle_t=" << cycle->trans << " cycle_r=" << cycle->deg
+                          << " chi2=" << edge_loops_[first + k]->Chi2() << (rollback ? " rollback" : " accepted");
+            }
+            if (rollback) {
+                for (size_t k = first; k < edge_loops_.size(); ++k) edge_loops_[k]->SetLevel(1);
+                for (size_t k = 0; k < kf_vert_.size(); ++k) kf_vert_[k]->SetEstimate(before_solve[k]);
+                return false;
+            }
+        }
+        while (!batch) {
+            size_t worst = edge_loops_.size();
+            double peak = options_.loop_chi2_;
+            for (size_t i = first; i < edge_loops_.size(); ++i) {
+                const auto& edge = edge_loops_[i];
+                if (edge->Level() != 0) continue;
+                const double chi = edge->Chi2();
+                if (!std::isfinite(chi) || chi > peak) {
+                    worst = i;
+                    peak = chi;
+                    if (!std::isfinite(chi)) break;
+                }
+            }
+            if (worst == edge_loops_.size()) break;
+            LOG(INFO) << "online chi2 reject " << worst << " " << peak;
+            edge_loops_[worst]->SetLevel(1);
+            for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
+            optimizer_->InitializeOptimization();
+            optimizer_->Optimize(20);
+            online_resolved = true;
+        }
+    }
     for (const auto& edge : edge_loops_) {
         if (edge->GetVertex(1)->GetId() != cur_kf_->GetID()) continue;
         LOG(INFO) << "DIAG_SOLVE " << std::setprecision(10) << edge->GetVertex(0)->GetId() << " "
@@ -593,7 +782,7 @@ void LoopClosing::PoseOptimization(bool final) {
     }
 
     // Publish/export a solution that no longer contains the rejected constraints.
-    if (rejected || !candidates_.empty()) {
+    if (rejected || (!online_resolved && !candidates_.empty())) {
         // Avoid retaining the free graph's gauge shift from a rejected solve.
         if (rejected) {
             for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
@@ -637,6 +826,7 @@ void LoopClosing::PoseOptimization(bool final) {
 
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+    return true;
 }
 
 }  // namespace lightning

@@ -26,7 +26,7 @@ class ImuProcess {
    public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
-    ImuProcess();
+    explicit ImuProcess(bool online_mode = true);
     ~ImuProcess();
 
     void Reset();
@@ -118,6 +118,7 @@ class ImuProcess {
     bool b_first_frame_ = true;
     bool imu_need_init_ = true;
 
+    const bool online_mode_;
     bool use_imu_filter_ = true;
     bool gap_guard_ = false;
     bool physical_filter_ = false;
@@ -126,7 +127,8 @@ class ImuProcess {
     IMUFilter filter_;
 };
 
-inline ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true) {
+inline ImuProcess::ImuProcess(bool online_mode)
+    : b_first_frame_(true), imu_need_init_(true), online_mode_(online_mode) {
     init_iter_num_ = 1;
     Q_.setZero();
     Q_.diagonal() << 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5;
@@ -278,7 +280,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 
     // A scan-derived twist is reliable only while scans arrive regularly.
     const double scan_dt = pcl_end_time - anchor;
-    if (scan_dt > 0.25) {
+    if (online_mode_ ? scan_dt >= 1.0 : scan_dt > 0.25) {
         sparse_until_ = pcl_end_time + 0.15;
         motion_stamp_ = -1.0;
     }
