@@ -1,0 +1,2163 @@
+diff --git a/msg/SlamInput.msg b/msg/SlamInput.msg
+index 62015dd2ab03e6e6183286fe1217bab4b6f25b2b..07a2ea24fa247b34cf804e311bc5647502cb4c3d 100644
+--- a/msg/SlamInput.msg
++++ b/msg/SlamInput.msg
+@@ -10,5 +10,6 @@ float64 lidar_end_time
+ float32[] xyzi
+ # One float64 per point: offset from scan begin in milliseconds.
+ float64[] point_time_ms
+-# Seven float64 per sample: timestamp seconds, ax, ay, az, gx, gy, gz.
++# Version 2 appends body up (x,y,z) to each sample, zero for unavailable.
++# Version 1 has seven float64 per sample: timestamp seconds, ax, ay, az, gx, gy, gz.
+ float64[] imu
+diff --git a/src/common/imu.h b/src/common/imu.h
+index 842a8bf40ba3136b3e07b2f0a55066dd932f4cc5..d6a752da22bd5809326e4445e304e7cd89bc2686 100644
+--- a/src/common/imu.h
++++ b/src/common/imu.h
+@@ -12,6 +12,13 @@ namespace lightning {
+ /// 内部定义的里程计观测，如果需要ROS，则从sensor_msg/Imu 的消息转换过来
+ struct IMU {
+     double timestamp = 0;
++    Vec3d up_body = Vec3d::Zero();  // Zero means no attitude measurement.
++
++    void SetAttitude(const Quatd& q, double variance) {
++        if (variance >= 0 && variance < 0.1 && std::abs(q.squaredNorm() - 1.0) < 0.02) {
++            up_body = q.normalized().conjugate() * Vec3d::UnitZ();
++        }
++    }
+     Vec3d angular_velocity = Vec3d::Zero();
+     Vec3d linear_acceleration = Vec3d::Zero();
+ };
+diff --git a/src/common/loop_candidate.h b/src/common/loop_candidate.h
+index b72248e8e28bb488ea1fa02a946f4513a0ba39e7..d05b22af03f31fce24ffd82a6249e38b82372ba7 100644
+--- a/src/common/loop_candidate.h
++++ b/src/common/loop_candidate.h
+@@ -20,7 +20,11 @@ struct LoopCandidate {
+     uint64_t idx2_ = 0;
+     SE3 Tij_;
+ 
++    bool consistent_ = false;
+     double ndt_score_ = 0.0;
++    double overlap_ = 0.0;
++    double forward_overlap_ = 0.0;
++    bool registered_ = false;
+ };
+ 
+ }  // namespace lightning
+diff --git a/src/core/lio/eskf.cc b/src/core/lio/eskf.cc
+index 0d24c4c530f3091dc0e88f7e78ca047a23665c8e..66a38783460e1e3ba86a320b1750b19ad9224199 100644
+--- a/src/core/lio/eskf.cc
++++ b/src/core/lio/eskf.cc
+@@ -6,6 +6,41 @@
+ 
+ namespace lightning {
+ 
++void ESKF::Coast(double dt) {
++    if (dt <= 0) return;
++    // Exponential decay limits displacement even during a prolonged outage.
++    constexpr double tau = 3.0;
++    const double decay = std::exp(-dt / tau);
++    const double travel = tau * (1.0 - decay);
++    x_.pos_ += x_.vel_ * travel;
++    x_.vel_ *= decay;
++    x_.timestamp_ += dt;
++    CovType F = CovType::Identity();
++    F.block<3, 3>(0, 12).diagonal().setConstant(travel);
++    F.block<3, 3>(12, 12).diagonal().setConstant(decay);
++    P_ = F * P_ * F.transpose();
++    const double uncertainty = std::min(dt, tau);
++    P_.diagonal().segment<3>(0).array() += 0.04 * uncertainty;
++    P_.diagonal().segment<3>(3).array() += 0.0025 * uncertainty;
++    P_.diagonal().segment<3>(12).array() += 0.25 * uncertainty;
++}
++
++void ESKF::Coast(double dt, const Vec3d& omega, bool lidar_gap) {
++    if (dt <= 0) return;
++    const SO3 turn = SO3::exp(omega * dt);
++    x_.rot_ = x_.rot_ * turn;
++    x_.pos_ += x_.vel_ * dt;
++    x_.timestamp_ += dt;
++    CovType F = CovType::Identity();
++    F.block<3, 3>(3, 3) = turn.inverse().matrix();
++    F.block<3, 3>(0, 12).diagonal().setConstant(dt);
++    P_ = F * P_ * F.transpose();
++    P_.diagonal().segment<3>(0).array() += 0.04 * dt;
++    P_.diagonal().segment<2>(3).array() += (lidar_gap ? 0.0001 : 0.01) * dt;
++    P_(5, 5) += 0.01 * dt;
++    P_.diagonal().segment<3>(12).array() += 0.5 * dt;
++}
++
+ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce) {
+     Eigen::Matrix<double, 24, 1> f_ = x_.get_f(gyro, acce);  // 调用get_f 获取 速度 角速度 加速度
+     Eigen::Matrix<double, 24, 23> f_x_ = x_.df_dx(acce);
+diff --git a/src/core/lio/eskf.hpp b/src/core/lio/eskf.hpp
+index f7c7053eed1569eec40139dfeba7e4511b07cc16..cbdd4402edf5b996b82d23aa9753d52c5b2b5901 100644
+--- a/src/core/lio/eskf.hpp
++++ b/src/core/lio/eskf.hpp
+@@ -90,6 +90,8 @@ class ESKF {
+     }
+ 
+     /// IMU预测
++    void Coast(double dt);
++    void Coast(double dt, const Vec3d& omega, bool lidar_gap = false);
+     void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce);
+ 
+     /// 自定义模型更新
+diff --git a/src/core/lio/imu_filter.h b/src/core/lio/imu_filter.h
+index 813708686d82c89e922be0fb7257c8ec231ff5e1..33edcbba660c5c3d76fa48b4443305f6f74ec081 100644
+--- a/src/core/lio/imu_filter.h
++++ b/src/core/lio/imu_filter.h
+@@ -40,6 +40,14 @@ class IMUFilter {
+    public:
+     IMUFilter() { prev_filtered_.timestamp = -1; }
+ 
++    static IMU LimitMotion(IMU sample, double max_gyro, double max_acc) {
++        const double rate = sample.angular_velocity.norm();
++        const double acc = sample.linear_acceleration.norm();
++        if (rate > max_gyro) sample.angular_velocity *= max_gyro / rate;
++        if (acc > max_acc) sample.linear_acceleration *= max_acc / acc;
++        return sample;
++    }
++
+     // 设置滤波参数
+     void SetMedianWindowSize(int size) {
+         if (size >= 3 && size % 2 == 1) {
+diff --git a/src/core/lio/imu_processing.hpp b/src/core/lio/imu_processing.hpp
+index 812d5375e9558173cb6404f4f48602a91eba46a1..7f30e78d791a90b3ff424e90f4ecead35b63bff7 100644
+--- a/src/core/lio/imu_processing.hpp
++++ b/src/core/lio/imu_processing.hpp
+@@ -26,7 +26,7 @@ class ImuProcess {
+    public:
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+ 
+-    ImuProcess();
++    explicit ImuProcess(bool online_mode = true);
+     ~ImuProcess();
+ 
+     void Reset();
+@@ -38,8 +38,41 @@ class ImuProcess {
+ 
+     void Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan);
+ 
++    void SetLastCorrection(const NavState &state) {
++        last_correction_ = state.timestamp_;
++        forward_ = std::clamp((state.rot_.inverse() * state.vel_).x(), -3.0, 3.0);
++    }
++    double MissingImuTime() const { return missing_imu_time_; }
++    bool Recovering(double stamp) const { return stamp < recovery_until_; }
++    void ObserveMotion(const NavState &prev, const NavState &curr) {
++        const double dt = curr.timestamp_ - prev.timestamp_;
++        if (prev.timestamp_ < sparse_until_ || dt < 0.02 || dt > 0.25) return;
++        const Vec3d omega = (prev.rot_.inverse() * curr.rot_).log() / dt;
++        const Vec3d velocity = (curr.pos_ - prev.pos_) / dt;
++        if (omega.norm() > 3.0 || velocity.norm() > 5.0) return;
++        const double gain = motion_stamp_ > prev.timestamp_ - 0.35 ? 0.65 : 1.0;
++        scan_omega_ += gain * (omega - scan_omega_);
++        scan_velocity_ += gain * (velocity - scan_velocity_);
++        motion_stamp_ = curr.timestamp_;
++    }
+     bool IsIMUInited() const { return imu_need_init_ == false; }
+     void SetUseIMUFilter(bool enabled) { use_imu_filter_ = enabled; }
++    void SetOverlapDeskew(bool enabled) { overlap_deskew_ = enabled; }
++    void SetMotionGuard(bool gap_guard, bool physical, double max_gyro, double max_acc) {
++        gap_guard_ = gap_guard;
++        physical_filter_ = physical;
++        max_gyro_ = max_gyro;
++        max_acc_ = max_acc;
++    }
++    void PredictLatest(ESKF &state, double dt, const IMU &sample) const {
++        if (gap_guard_ && dt > 0.1) {
++            state.Coast(dt);
++            return;
++        }
++        const IMU clean = use_imu_filter_ && physical_filter_
++                              ? IMUFilter::LimitMotion(sample, max_gyro_, max_acc_) : sample;
++        state.Predict(dt, Q_, clean.angular_velocity, clean.linear_acceleration);
++    }
+     bool UseIMUFilter() const { return use_imu_filter_; }
+ 
+     double GetMeanAccNorm() const { return mean_acc_.norm(); }
+@@ -63,10 +96,20 @@ class ImuProcess {
+     std::deque<lightning::IMUPtr> imu_queue_;
+ 
+     std::vector<Pose6D> imu_pose_;
++    bool overlap_deskew_ = false;
++    std::deque<Pose6D> motion_history_;  // absolute interval start, acceleration and angular rate
+     Mat3d R_lidar_imu_ = Mat3d ::Identity();
+     Vec3d t_lidar_mu_ = Vec3d ::Zero();
+     Vec3d mean_acc_ = Vec3d::Zero();
+     Vec3d mean_gyr_ = Vec3d::Zero();
++    double missing_imu_time_ = 0.0;
++    double sparse_until_ = -1.0;
++    double last_correction_ = -1.0;
++    double forward_ = 0.0;
++    double recovery_until_ = -1.0;
++    double motion_stamp_ = -1.0;
++    Vec3d scan_omega_ = Vec3d::Zero();
++    Vec3d scan_velocity_ = Vec3d::Zero();
+     Vec3d angvel_last_ = Vec3d ::Zero();
+     Vec3d acc_s_last_ = Vec3d ::Zero();
+ 
+@@ -75,11 +118,17 @@ class ImuProcess {
+     bool b_first_frame_ = true;
+     bool imu_need_init_ = true;
+ 
++    const bool online_mode_;
+     bool use_imu_filter_ = true;
++    bool gap_guard_ = false;
++    bool physical_filter_ = false;
++    double max_gyro_ = 6.0;
++    double max_acc_ = 40.0;
+     IMUFilter filter_;
+ };
+ 
+-inline ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true) {
++inline ImuProcess::ImuProcess(bool online_mode)
++    : b_first_frame_(true), imu_need_init_(true), online_mode_(online_mode) {
+     init_iter_num_ = 1;
+     Q_.setZero();
+     Q_.diagonal() << 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5;
+@@ -101,6 +150,8 @@ inline void ImuProcess::Reset() {
+ 
+     imu_need_init_ = true;
+     init_iter_num_ = 1;
++    motion_history_.clear();
++    last_lidar_end_time_ = 0;
+     imu_queue_.clear();
+     imu_pose_.clear();
+     last_imu_.reset(new lightning::IMU());
+@@ -177,7 +228,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+     /*** add the imu_ of the last frame-tail to the of current frame-head ***/
+     auto v_imu = meas.imu_;
+     v_imu.push_front(last_imu_);
+-    const double &imu_end_time = v_imu.back()->timestamp;
++    const double imu_end_time = v_imu.back()->timestamp;
+ 
+     const double &pcl_beg_time = meas.lidar_begin_time_;
+     const double &pcl_end_time = meas.lidar_end_time_;
+@@ -185,7 +236,28 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+     /*** Initialize IMU pose ***/
+     auto imu_state = kf_state.GetX();
+     imu_pose_.clear();
+-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
++    const double anchor = last_lidar_end_time_ > 0 ? last_lidar_end_time_ : last_imu_->timestamp;
++    imu_pose_.emplace_back(overlap_deskew_ ? anchor - pcl_beg_time : 0.0, acc_s_last_, angvel_last_,
++                           imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
++    if (overlap_deskew_) {
++        // Reconstruct the overlap backwards from the corrected pose, without re-integrating the filter.
++        for (auto it = motion_history_.rbegin(); it != motion_history_.rend(); ++it) {
++            auto &right = imu_pose_.back();
++            if (right.offset_time <= 0) break;
++            const double left = std::max(0.0, it->offset_time - pcl_beg_time);
++            const double span = right.offset_time - left;
++            if (span <= 0) continue;
++            right.gyr = it->gyr;
++            right.acc = it->acc;
++            Pose6D prev = right;
++            prev.offset_time = left;
++            prev.rot = right.rot * math::exp(-right.gyr, span).matrix();
++            prev.pos -= right.vel * span - 0.5 * right.acc * span * span;
++            prev.vel -= right.acc * span;
++            imu_pose_.push_back(prev);
++        }
++        std::reverse(imu_pose_.begin(), imu_pose_.end());
++    }
+ 
+     /*** forward propagation at each imu_ point ***/
+     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
+@@ -196,26 +268,114 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+     Vec3d gyro = Vec3d::Zero();
+ 
+     if (use_imu_filter_) {
+-        for (auto &imu : v_imu) {
+-            auto imu_f = filter_.Filter(*imu);
+-            *imu = imu_f;
++        // The carry sample is already filtered. Never feed it back into the history.
++        for (size_t i = overlap_deskew_ ? 1 : 0; i < v_imu.size(); ++i) {
++            if (gap_guard_ && i > 0 && v_imu[i]->timestamp - v_imu[i-1]->timestamp > 0.1)
++                filter_ = IMUFilter();
++            const IMU clean = physical_filter_ ? IMUFilter::LimitMotion(*v_imu[i], max_gyro_, max_acc_)
++                                               : filter_.Filter(*v_imu[i]);
++            v_imu[i] = std::make_shared<IMU>(clean);
+         }
+     }
+ 
++    // A scan-derived twist is reliable only while scans arrive regularly.
++    const double scan_dt = pcl_end_time - anchor;
++    if (online_mode_ ? scan_dt >= 1.0 : scan_dt > 0.25) {
++        sparse_until_ = pcl_end_time + 0.15;
++        motion_stamp_ = -1.0;
++    }
++    const bool sparse = pcl_end_time < sparse_until_;
++    const double limit = last_correction_ + 0.35;
++    const bool outage = gap_guard_ && sparse && last_correction_ >= 0 && pcl_end_time > limit;
++    if (outage) recovery_until_ = std::max(recovery_until_, pcl_end_time + 0.4);
++    auto constrain = [&](double stamp, double step) {
++        if (!outage || stamp <= limit) return;
++        const double elapsed = std::min(stamp - limit, step);
++        auto state = kf_state.GetX();
++        Vec3d body = state.rot_.inverse() * state.vel_;
++        body.x() = forward_ + (body.x() - forward_) * std::exp(-elapsed);
++        body.y() *= std::exp(-5.0 * elapsed);
++        body.z() *= std::exp(-8.0 * elapsed);
++        if (body.norm() > 3.5) body *= 3.5 / body.norm();
++        const Vec3d velocity = state.rot_ * body;
++        state.pos_ += 0.5 * elapsed * (velocity - state.vel_);
++        state.vel_ = velocity;
++        kf_state.ChangeX(state);
++    };
++    missing_imu_time_ = 0.0;
++    double cursor = anchor;
++    auto coast_to = [&](double stamp, double last_sample) {
++        const double duration = stamp - cursor;
++        if (duration <= 0) return;
++        // Measure the full IMU gap across scan boundaries, including empty scans.
++        if (stamp - last_sample > 0.15) recovery_until_ = stamp + 1.5;
++        const bool recovering = Recovering(stamp);
++        if (recovering) missing_imu_time_ += duration;
++        if (!recovering || (sparse && !outage)) {
++            const Vec3d v0 = kf_state.GetX().vel_;
++            kf_state.Coast(duration);
++            angvel_last_.setZero();
++            acc_s_last_ = (kf_state.GetX().vel_ - v0) / duration;
++        } else {
++            if (!outage && !sparse && cursor - motion_stamp_ < 0.35) {
++                auto start = kf_state.GetX();
++                start.vel_ = scan_velocity_;
++                kf_state.ChangeX(start);
++                imu_pose_.back().vel = scan_velocity_;
++                angvel_last_ = scan_omega_;
++                const double tilt_rate = angvel_last_.head<2>().norm();
++                if (tilt_rate > 0.8) angvel_last_.head<2>() *= 0.8 / tilt_rate;
++            }
++            // Use the same body rate and world velocity for propagation and deskew.
++            acc_s_last_.setZero();
++            // Bound extrapolated turns when both sensors are silent.
++            if (outage) {
++                angvel_last_.head<2>().setZero();
++                angvel_last_.z() *= std::min(1.0, 0.12 / duration);
++            }
++            kf_state.Coast(duration, angvel_last_, outage);
++            constrain(stamp, duration);
++        }
++        const auto &end = kf_state.GetX();
++        imu_pose_.emplace_back(stamp - pcl_beg_time, acc_s_last_, angvel_last_, end.vel_, end.pos_, end.rot_.matrix());
++        if (overlap_deskew_)
++            motion_history_.emplace_back(cursor, acc_s_last_, angvel_last_, Vec3d::Zero(), Vec3d::Zero(), Mat3d::Identity());
++        cursor = stamp;
++        LOG(INFO) << "IMU coast seconds: " << duration;
++    };
+     for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
+         auto &&head = *(it_imu);
+         auto &&tail = *(it_imu + 1);
+ 
++        if (gap_guard_) {
++            if (tail->timestamp <= cursor) continue;
++            const double sample_gap = tail->timestamp - head->timestamp;
++            if (sample_gap > 0.1) LOG(WARNING) << "get abnormal dt: " << sample_gap;
++            if (sample_gap > 0.03) {
++                coast_to(tail->timestamp, head->timestamp);
++                gyro = tail->angular_velocity;
++                acc = tail->linear_acceleration * (G_m_s2 / mean_acc_.norm());
++                continue;
++            }
++        }
+         if (tail->timestamp < last_lidar_end_time_) {
+             continue;
+         }
+ 
+-        angvel_avr = .5 * (head->angular_velocity + tail->angular_velocity);
+-        acc_avr = .5 * (head->linear_acceleration + tail->linear_acceleration);
++        // Integrate only the unconsumed part of a sample interval straddling scan end.
++        double head_weight = 0.5;
++        if (gap_guard_ && cursor > head->timestamp) {
++            head_weight *= (tail->timestamp - cursor) / (tail->timestamp - head->timestamp);
++        }
++        angvel_avr = head_weight * head->angular_velocity + (1.0 - head_weight) * tail->angular_velocity;
++        acc_avr = head_weight * head->linear_acceleration + (1.0 - head_weight) * tail->linear_acceleration;
+ 
+         acc_avr = acc_avr * G_m_s2 / mean_acc_.norm();  // - state_inout.ba;
+ 
+-        if (head->timestamp < last_lidar_end_time_) {
++        if (gap_guard_) {
++            dt = tail->timestamp - cursor;
++            cursor = tail->timestamp;
++        } else if (head->timestamp < last_lidar_end_time_) {
+             dt = tail->timestamp - last_lidar_end_time_;
+         } else {
+             dt = tail->timestamp - head->timestamp;
+@@ -235,6 +395,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+         Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
+         Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
+         kf_state.Predict(dt, Q_, gyro, acc);
++        constrain(cursor, dt);
+ 
+         // LOG(INFO) << "gyro: " << gyro.transpose() << ", dt: " << dt;
+ 
+@@ -253,24 +414,54 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+             acc_s_last_.setZero();
+         }
+ 
++        if (overlap_deskew_ && tail->timestamp > pcl_end_time - 0.25) {
++            motion_history_.emplace_back(tail->timestamp - dt, acc_s_last_, angvel_last_, Vec3d::Zero(),
++                                         Vec3d::Zero(), Mat3d::Identity());
++        }
+         double &&offs_t = tail->timestamp - pcl_beg_time;
+         imu_pose_.emplace_back(
+             Pose6D(offs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
+     }
+ 
+     /*** calculated the pos and attitude prediction at the frame-end ***/
+-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
+-    dt = note * (pcl_end_time - imu_end_time);
+-    kf_state.Predict(dt, Q_, gyro, acc);
++    dt = gap_guard_ ? pcl_end_time - cursor : std::abs(pcl_end_time - imu_end_time);
++    if (gap_guard_ && (dt > 0.03 || cursor == anchor)) {
++        coast_to(pcl_end_time, imu_end_time);
++    } else if (dt > 0) {
++        if (gap_guard_) {
++            // The latest measured sample is the causal boundary value for this short remainder.
++            gyro = v_imu.back()->angular_velocity;
++            acc = v_imu.back()->linear_acceleration * (G_m_s2 / mean_acc_.norm());
++        }
++        kf_state.Predict(dt, Q_, gyro, acc);
++        constrain(pcl_end_time, dt);
++        if (gap_guard_) {
++            const auto &end = kf_state.GetX();
++            angvel_last_ = gyro - end.bg_;
++            acc_s_last_ = end.rot_ * (acc - end.ba_) + end.grav_.vec_;
++            if (kf_state.ConstantVelocity()) acc_s_last_.setZero();
++            imu_pose_.emplace_back(pcl_end_time - pcl_beg_time, acc_s_last_, angvel_last_, end.vel_, end.pos_,
++                                   end.rot_.matrix());
++            if (overlap_deskew_) {
++                motion_history_.emplace_back(cursor, acc_s_last_, angvel_last_, Vec3d::Zero(), Vec3d::Zero(),
++                                             Mat3d::Identity());
++            }
++        }
++    }
++    if (gap_guard_) kf_state.SetTime(pcl_end_time);
+ 
+     imu_state = kf_state.GetX();
+-    last_imu_ = meas.imu_.back();
++    last_imu_ = v_imu.back();
+     last_lidar_end_time_ = pcl_end_time;
++    while (!motion_history_.empty() && motion_history_.front().offset_time < pcl_end_time - 0.25)
++        motion_history_.pop_front();
+ 
+     /*** sort point clouds by offset time ***/
+     pcl_out = meas.scan_;
+-    std::sort(pcl_out->points.begin(), pcl_out->points.end(),
+-              [](const PointType &p1, const PointType &p2) { return p1.timestamp < p2.timestamp; });
++    auto earlier = [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; };
++    if (!std::is_sorted(pcl_out->begin(), pcl_out->end(), earlier)) {
++        std::sort(pcl_out->begin(), pcl_out->end(), earlier);
++    }
+ 
+     /*** undistort each lidar point (backward propagation) ***/
+     if (pcl_out->empty()) {
+@@ -287,7 +478,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+         acc_imu = (tail->acc);
+         angvel_avr = (tail->gyr);
+ 
+-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
++        for (; it_pcl->timestamp * 1e-3 >= head->offset_time; --it_pcl) {
+             dt = it_pcl->timestamp / double(1000) - head->offset_time;
+ 
+             /* Transform to the 'end' frame, using only the rotation
+@@ -308,15 +499,14 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
+             it_pcl->y = p_compensate(1);
+             it_pcl->z = p_compensate(2);
+ 
+-            if (it_pcl == pcl_out->points.begin()) {
+-                break;
+-            }
++            if (it_pcl == pcl_out->points.begin()) return;
+         }
+     }
+ }
+ 
+ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
+-    if (meas.imu_.empty()) {
++    if (meas.imu_.empty() && (imu_need_init_ || !gap_guard_)) {
++        scan.reset(new PointCloudType());
+         return;
+     }
+ 
+diff --git a/src/core/lio/laser_mapping.cc b/src/core/lio/laser_mapping.cc
+index ce7fd1a0be5daee1ea6e3e4bbb89cf6fc48b6d89..9c63f0ea2d399bf6dac5ce6c3b70ce8b46658bc1 100644
+--- a/src/core/lio/laser_mapping.cc
++++ b/src/core/lio/laser_mapping.cc
+@@ -1,3 +1,4 @@
++#include <chrono>
+ #include <pcl/common/transforms.h>
+ #include <yaml-cpp/yaml.h>
+ #include <fstream>
+@@ -76,7 +77,17 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
+         ivox_nearby_type = yaml["fasterlio"]["ivox_nearby_type"].as<int>();
+         use_aa_ = yaml["fasterlio"]["use_aa"].as<bool>();
+         // Preserve the historical default, but honor the Mid360 preset's raw IMU setting.
+-        p_imu_->SetUseIMUFilter(yaml["fasterlio"]["imu_filter"].as<bool>(true));
++        const auto lio = yaml["fasterlio"];
++        tilt_weight_ = lidar_type == 3 ? lio["imu_tilt_weight"].as<double>(0.0) : 0;
++        if (!(tilt_weight_ >= 0 && tilt_weight_ <= 3000)) return false;
++        p_imu_->SetUseIMUFilter(lio["imu_filter"].as<bool>(true));
++        gap_guard_ = lidar_type == 3 && lio["imu_gap_guard"].as<bool>(true);
++        const double max_gyro = lio["max_gyro_rad_s"].as<double>(6.0);
++        const double max_acc = lio["max_acc_m_s2"].as<double>(40.0);
++        if (!(max_gyro > 0 && max_acc > 0)) return false;
++        p_imu_->SetMotionGuard(gap_guard_, lidar_type == 3 && lio["physical_imu_filter"].as<bool>(true),
++                               max_gyro, max_acc);
++        preprocess_->sanitize_time_ = lidar_type == 3 && lio["sanitize_lidar_time"].as<bool>(true);
+         const auto motion_model = yaml["fasterlio"]["motion_model"].as<std::string>("inertial");
+         if (motion_model != "inertial" && motion_model != "constant_velocity") {
+             LOG(ERROR) << "Unknown motion_model: " << motion_model;
+@@ -108,6 +119,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
+         LOG(INFO) << "Using Velodyne 32 Lidar";
+     } else if (lidar_type == 3) {
+         preprocess_->SetLidarType(LidarType::ROBOSENSE);
++        p_imu_->SetOverlapDeskew(preprocess_->sanitize_time_);
+         LOG(INFO) << "Using RoboSense LiDAR";
+     } else {
+         LOG(WARNING) << "unknown lidar_type";
+@@ -143,7 +155,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
+ 
+ LaserMapping::LaserMapping(Options options) : options_(options) {
+     preprocess_.reset(new PointCloudPreprocess());
+-    p_imu_.reset(new ImuProcess());
++    p_imu_.reset(new ImuProcess(options_.online_mode_));
+ }
+ 
+ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
+@@ -152,6 +164,11 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
+     double timestamp = imu->timestamp;
+ 
+     UL lock(mtx_buffer_);
++    if (gap_guard_ && (!std::isfinite(timestamp) || !imu->linear_acceleration.allFinite() ||
++                       !imu->angular_velocity.allFinite() || timestamp <= last_timestamp_imu_)) {
++        LOG(WARNING) << "Rejected invalid or stale IMU";
++        return;
++    }
+     if (timestamp < last_timestamp_imu_) {
+         LOG(WARNING) << "imu loop back, clear buffer";
+         imu_buffer_.clear();
+@@ -161,7 +178,7 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
+         /// 更新最新imu状态
+         const double dt = timestamp - kf_imu_.GetX().timestamp_;
+         if (dt > 0) {
+-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
++            p_imu_->PredictLatest(kf_imu_, dt, *imu);
+             kf_imu_.SetTime(timestamp);
+         }
+ 
+@@ -227,7 +244,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+         return true;
+     }
+ 
+-    if (enable_skip_lidar_) {
++    const bool recovering = p_imu_->Recovering(lidar_end_time_);
++    if (enable_skip_lidar_ && !recovering) {
+         skip_lidar_cnt_++;
+         skip_lidar_cnt_ = skip_lidar_cnt_ % skip_lidar_num_;
+ 
+@@ -269,6 +287,106 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+         cur_pts = scan_down_body_->size();
+     }
+ 
++    const double gap = recovering && last_updated_scan_ ? lidar_end_time_ - last_updated_state_.timestamp_ : 0.0;
++    const double missing = p_imu_->MissingImuTime();
++    const bool blind_turn = gap > 0.0 && missing > 0.08;
++    if (gap >= 0.8 || blind_turn) {
++        const auto started = std::chrono::steady_clock::now();
++        const bool short_gap = gap < 0.8;
++        const int stride = short_gap ? std::max(1, (cur_pts + 127) / 128) : std::max(1, cur_pts / 256);
++        auto seed = kf_.GetX();
++        const auto score = [&](const NavState& pose) {
++            const Mat3f rot = (pose.rot_ * pose.offset_R_lidar_).matrix().cast<float>();
++            const Vec3f pos = (pose.rot_ * pose.offset_t_lidar_ + pose.pos_).cast<float>();
++            double sum = 0;
++            PointType q{};
++            PointVector neighbors;
++            for (int i = 0; i < cur_pts; i += stride) {
++                q.getVector3fMap() = rot * scan_down_body_->points[i].getVector3fMap() + pos;
++                if (q.getVector3fMap().allFinite() && ivox_->GetClosestPoint(q, neighbors, 1, 0.4)) {
++                    const float d2 = (q.getVector3fMap() - neighbors.front().getVector3fMap()).squaredNorm();
++                    sum += std::max(0.0f, 1.0f - d2 / 0.16f);
++                }
++            }
++            return sum;
++        };
++        const double initial = score(seed);
++        double best = initial;
++        auto consider = [&](const NavState& trial) {
++            const double quality = score(trial);
++            if (quality > best) {
++                best = quality;
++                seed = trial;
++            }
++        };
++        if (short_gap) {
++            const int samples = (cur_pts + stride - 1) / stride;
++            const bool search = initial < 0.50 * samples;
++            double applied_deg = 0.0;
++            if (search) {
++                const auto sweep = [&](double degrees, int steps) {
++                    const auto center = seed;
++                    for (int k = -steps; k <= steps; ++k) {
++                        if (k == 0) continue;
++                        auto trial = center;
++                        trial.rot_ = SO3::exp(Vec3d(0, 0, k * degrees * M_PI / 180.0)) * center.rot_;
++                        consider(trial);
++                    }
++                };
++                sweep(6.0, 3);
++                sweep(2.0, 2);
++                if (best > std::max(0.15 * samples, initial * 1.30)) {
++                    applied_deg = (seed.rot_ * kf_.GetX().rot_.inverse()).log().z() * 180.0 / M_PI;
++                    kf_.ChangeX(seed);
++                }
++            }
++            const auto elapsed = std::chrono::steady_clock::now() - started;
++            LOG(INFO) << "DIAG_YAW " << int(search) << " "
++                      << std::chrono::duration<double, std::milli>(elapsed).count() << " " << initial << " " << best
++                      << " " << applied_deg << " " << std::setprecision(16) << lidar_end_time_;
++        } else {
++            // A turn during a joint outage may put distant returns outside the local voxel neighborhood.
++            if (blind_turn) {
++                const auto center = seed;
++                const int steps = std::clamp(static_cast<int>(std::ceil(missing * 20)), 3, 12);
++                for (int k = -steps; k <= steps; ++k) {
++                    auto trial = center;
++                    trial.rot_ = SO3::exp(Vec3d(0, 0, k * 0.05)) * center.rot_;
++                    consider(trial);
++                }
++            }
++            auto alternate = seed;
++            alternate.pos_ = last_updated_state_.pos_ + last_updated_state_.vel_ * gap;
++            consider(alternate);
++            alternate.pos_.z() = last_updated_state_.pos_.z();
++            consider(alternate);
++            for (double step : {0.6, 0.25, 0.1}) {
++                const auto center = seed;
++                for (int i = -3; i <= 3; ++i) {
++                    for (int j = -1; j <= 1; ++j) {
++                        auto trial = center;
++                        trial.pos_ += center.rot_ * Vec3d(i * step, j * step, 0);
++                        consider(trial);
++                    }
++                }
++                const auto translated = seed;
++                for (int i = -2; i <= 2; ++i) {
++                    for (int j = -1; j <= 1; ++j) {
++                        auto trial = translated;
++                        trial.pos_.z() += j * step;
++                        trial.rot_ = SO3::exp(Vec3d(0, 0, i * step * 0.12)) * translated.rot_;
++                        consider(trial);
++                    }
++                }
++            }
++            if (best > std::max(20.0, initial * 1.15)) kf_.ChangeX(seed);
++            auto prior = kf_.GetP();
++            prior.diagonal().segment<3>(0).array() += 0.04 * std::min(gap * gap, 25.0);
++            prior.diagonal().segment<3>(12).array() += 0.1 * std::min(gap, 5.0);
++            kf_.ChangeP(prior);
++        }
++    }
++    bool rejected = false;
+     scan_down_world_->resize(cur_pts);
+     nearest_points_.resize(cur_pts);
+ 
+@@ -280,10 +398,42 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+             plane_coef_.resize(cur_pts, Vec4f::Zero());
+ 
+             auto old_state = kf_.GetX();
++            const auto old_cov = kf_.GetP();
++            if (recovering) {
++                // Decouple biases from LiDAR innovations during inertial gaps.
++                auto prior = old_cov;
++                prior.block<6, 15>(15, 0).setZero();
++                prior.block<15, 6>(0, 15).setZero();
++                prior.block<6, 2>(15, 21).setZero();
++                prior.block<2, 6>(21, 15).setZero();
++                kf_.ChangeP(prior);
++            }
+ 
++            scan_up_.setZero();
++            if (tilt_weight_ > 0 && !measures_.imu_.empty()) {
++                const auto& sample = *measures_.imu_.back();
++                const double age = lidar_end_time_ - sample.timestamp;
++                if (age >= 0 && age < 0.015 && std::abs(sample.up_body.squaredNorm() - 1.0) < 0.01) {
++                    // Rotate body up to scan end using only the last available angular velocity.
++                    const Vec3d up = SO3::exp((old_state.bg_ - sample.angular_velocity) * age) * sample.up_body;
++                    const Vec3d measured = old_state.rot_ * up;
++                    if (up_map_.isZero()) up_map_ = measured;
++                    if (measured.dot(up_map_) > 0.98) scan_up_ = up;
++                }
++            }
+             kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
+             state_point_ = kf_.GetX();
+ 
++            if (gap_guard_ && (effect_feat_num_ < (gap >= 0.8 ? std::clamp(cur_pts / 10, 12, 200) : 12) || !state_point_.ToState().allFinite() ||
++                               !kf_.GetP().allFinite() || (state_point_.pos_ - old_state.pos_).norm() > 2.0 ||
++                               (state_point_.rot_.inverse() * old_state.rot_).log().norm() > 0.6)) {
++                rejected = true;
++                old_state.vel_ *= 0.5;
++                kf_.ChangeX(old_state);
++                kf_.ChangeP(old_cov);
++                state_point_ = old_state;
++                LOG(WARNING) << "Rejected degraded LiDAR update, matches: " << effect_feat_num_;
++            }
+             if (keep_first_imu_estimation_ && all_keyframes_.size() < 5 &&
+                 (old_state.rot_.inverse() * state_point_.rot_).log().norm() > 0.3 * M_PI / 180) {
+                 kf_.ChangeX(old_state);
+@@ -292,6 +442,10 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+                 LOG(INFO) << "set state as prediction";
+             }
+ 
++            LOG(INFO) << "DIAG_FRAME " << std::setprecision(16) << lidar_end_time_ << " "
++                      << std::setprecision(8) << old_state.pos_.transpose() << " " << old_state.vel_.transpose()
++                      << " " << state_point_.pos_.transpose() << " " << state_point_.vel_.transpose()
++                      << " " << effect_feat_num_ << " " << recovering << " " << rejected;
+             SE3 delta = old_state.GetPose().inverse() * state_point_.GetPose();
+             LOG(INFO) << "delta norm: " << delta.translation().norm() << ", " << delta.so3().log().norm() * 180 / M_PI;
+ 
+@@ -304,12 +458,22 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+         "IEKF Solve and Update");
+ 
+     // update local map
+-    Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
++    if (!rejected) Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+ 
+     LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " down " << cur_pts
+               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
+     console::Odometry(cur_pts, effect_feat_num_, state_point_.pos_.x(), state_point_.pos_.y(), state_point_.pos_.z());
+ 
++    if (rejected) {
++        UpdateIMUPrediction();
++        return false;
++    }
++    if (options_.is_in_slam_mode_) {
++        p_imu_->SetLastCorrection(state_point_);
++        if (last_updated_scan_ && effect_feat_num_ >= 200) p_imu_->ObserveMotion(last_updated_state_, state_point_);
++        last_updated_scan_ = scan_undistort_;
++        last_updated_state_ = state_point_;
++    }
+     /// keyframes
+     if (last_kf_ == nullptr) {
+         MakeKF();
+@@ -342,14 +506,25 @@ void LaserMapping::UpdateIMUPrediction() {
+     for (const auto &imu : imu_buffer_) {
+         const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
+         if (dt > 0) {
+-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
++            p_imu_->PredictLatest(kf_imu_, dt, *imu);
+             kf_imu_.SetTime(imu->timestamp);
+         }
+     }
+ }
+ 
+ void LaserMapping::MakeKF() {
+-    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan_undistort_, state_point_);
++    MakeKF(scan_undistort_, state_point_);
++}
++
++bool LaserMapping::FlushLastScan() {
++    if (!last_updated_scan_ || !last_kf_ || last_updated_state_.timestamp_ <= last_kf_->GetState().timestamp_)
++        return false;
++    MakeKF(last_updated_scan_, last_updated_state_);
++    return true;
++}
++
++void LaserMapping::MakeKF(const CloudPtr& scan, const NavState& state) {
++    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan, state);
+ 
+     if (last_kf_) {
+         // LOG(INFO) << "last kf lio: " << last_kf_->GetLIOPose().translation().transpose()
+@@ -362,13 +537,13 @@ void LaserMapping::MakeKF() {
+         kf->SetOptPose(kf->GetLIOPose());
+     }
+ 
+-    kf->SetState(state_point_);
++    kf->SetState(state);
+     console::Keyframe();
+ 
+-    LOG(INFO) << "LIO: create kf " << kf->GetID() << ", state: " << state_point_.pos_.transpose()
++    LOG(INFO) << "LIO: create kf " << kf->GetID() << ", state: " << state.pos_.transpose()
+               << ", kf opt pose: " << kf->GetOptPose().translation().transpose()
+               << ", lio pose: " << kf->GetLIOPose().translation().transpose() << ", time: " << std::setprecision(14)
+-              << state_point_.timestamp_;
++              << state.timestamp_;
+ 
+     if (options_.is_in_slam_mode_) {
+         all_keyframes_.emplace_back(kf);
+@@ -378,31 +553,49 @@ void LaserMapping::MakeKF() {
+ }
+ 
+ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+-    UL lock(mtx_buffer_);
++    UL preprocess_lock(mtx_preprocess_);
+     Timer::Evaluate(
+         [&, this]() {
+             scan_count_++;
+             double timestamp = ToSec(msg->header.stamp);
+-            if (timestamp < last_timestamp_lidar_) {
++            const bool timed = preprocess_->sanitize_time_;
++            if (timestamp < last_timestamp_lidar_ - (timed ? 0.02 : 0.0)) {
+                 LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                 return;
+             }
+ 
+-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
+-                      << ", latest imu: " << last_timestamp_imu_;
+-
+             CloudPtr cloud(new PointCloudType());
+             preprocess_->Process(msg, cloud);
+-
++            double begin = timestamp;
++            if (timed) {
++                if (cloud->size() < 2 || cloud->back().timestamp <= cloud->front().timestamp) {
++                    LOG(WARNING) << "No usable scan time interval";
++                    return;
++                }
++                const double end = timestamp + cloud->back().timestamp * 1e-3;
++                if (end <= last_accepted_end_) {
++                    LOG(WARNING) << "Discard stale scan end, dt: " << end - last_accepted_end_;
++                    return;
++                }
++                if (timestamp < last_timestamp_lidar_) LOG(INFO) << "Accepted interleaved header";
++                last_accepted_end_ = end;
++                const double first_ms = cloud->front().timestamp;
++                begin += first_ms * 1e-3;
++                for (auto &pt : *cloud) pt.timestamp -= first_ms;
++            }
++            UL lock(mtx_buffer_);
+             lidar_buffer_.push_back(cloud);
+-            time_buffer_.push_back(timestamp);
+-            last_timestamp_lidar_ = timestamp;
++            time_buffer_.push_back(begin);
++            const double latest_imu = last_timestamp_imu_;
++            last_timestamp_lidar_ = std::max(last_timestamp_lidar_, timestamp);
++            lock.unlock();
++            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp << ", latest imu: " << latest_imu;
+         },
+         "Preprocess (Standard)");
+ }
+ 
+ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg) {
+-    UL lock(mtx_buffer_);
++    UL preprocess_lock(mtx_preprocess_);
+     Timer::Evaluate(
+         [&, this]() {
+             scan_count_++;
+@@ -418,6 +611,7 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
+             CloudPtr cloud(new PointCloudType());
+             preprocess_->Process(msg, cloud);
+ 
++            UL lock(mtx_buffer_);
+             lidar_buffer_.push_back(cloud);
+             time_buffer_.push_back(timestamp);
+             last_timestamp_lidar_ = timestamp;
+@@ -426,7 +620,7 @@ void LaserMapping::ProcessPointCloud2(const livox_ros_driver2::msg::CustomMsg::S
+ }
+ 
+ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
+-    UL lock(mtx_buffer_);
++    UL preprocess_lock(mtx_preprocess_);
+     Timer::Evaluate(
+         [&, this]() {
+             scan_count_++;
+@@ -439,6 +633,7 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
+                 return;
+             }
+ 
++            UL lock(mtx_buffer_);
+             lidar_buffer_.push_back(cloud);
+             time_buffer_.push_back(timestamp);
+             last_timestamp_lidar_ = timestamp;
+@@ -454,7 +649,9 @@ bool LaserMapping::SyncPackages() {
+         lidar_pushed_ = false;
+         LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
+     }
+-    if (lidar_buffer_.empty() || imu_buffer_.empty()) {
++    // A second complete scan bounds the wait without using a wall-clock timeout.
++    const bool can_coast = gap_guard_ && p_imu_->IsIMUInited() && lidar_buffer_.size() >= 2;
++    if (lidar_buffer_.empty() || (imu_buffer_.empty() && !can_coast)) {
+         return false;
+     }
+ 
+@@ -466,7 +663,8 @@ bool LaserMapping::SyncPackages() {
+         if (measures_.scan_->points.size() <= 1) {
+             LOG(WARNING) << "Too few input point cloud!";
+             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+-        } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
++        } else if (!preprocess_->sanitize_time_ &&
++                   measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
+             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+         } else {
+             scan_num_++;
+@@ -481,21 +679,14 @@ bool LaserMapping::SyncPackages() {
+         lidar_pushed_ = true;
+     }
+ 
+-    if (last_timestamp_imu_ < lidar_end_time_) {
++    if (last_timestamp_imu_ < lidar_end_time_ && !can_coast) {
+         return false;
+     }
+ 
+     /*** push imu_ data, and pop from imu_ buffer ***/
+-    double imu_time = imu_buffer_.front()->timestamp;
+     measures_.imu_.clear();
+-    while ((!imu_buffer_.empty()) && (imu_time < lidar_end_time_)) {
+-        imu_time = imu_buffer_.front()->timestamp;
+-        if (imu_time > lidar_end_time_) {
+-            break;
+-        }
+-
++    while (!imu_buffer_.empty() && imu_buffer_.front()->timestamp <= lidar_end_time_) {
+         measures_.imu_.push_back(imu_buffer_.front());
+-
+         imu_buffer_.pop_front();
+     }
+ 
+@@ -708,6 +899,17 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
+         "    ObsModel (IEKF Build Jacobian)");
+ 
+     /// 填入中位数平方误差
++    if (!scan_up_.isZero() && effect_feat_num_ >= 12) {
++        // R^T up has rank two. Yaw about gravity and all translations remain free.
++        const Vec3d predicted = s.rot_.inverse() * up_map_;
++        const Vec3d error = scan_up_ - predicted;
++        const double scale = tilt_weight_ * std::min(1.0, 0.035 / std::max(1e-9, error.norm()));
++        obs.h_x_.conservativeResize(effect_feat_num_ + 3, 12);
++        obs.h_x_.bottomRows(3).setZero();
++        obs.h_x_.block<3, 3>(effect_feat_num_, 3) = scale * SO3::hat(predicted);
++        obs.residual_.conservativeResize(effect_feat_num_ + 3);
++        obs.residual_.tail<3>() = scale * error;
++    }
+     std::vector<double> res_sq2;
+     for (size_t i = 0; i < cnt_pts; ++i) {
+         if (point_selected_surf_[i]) {
+diff --git a/src/core/lio/laser_mapping.h b/src/core/lio/laser_mapping.h
+index 041a52eed21d5000e1e310404e7889b3567929e6..35a4d2ee937b9514b3c6b547015e5baf2ea89f81 100644
+--- a/src/core/lio/laser_mapping.h
++++ b/src/core/lio/laser_mapping.h
+@@ -35,6 +35,7 @@ class LaserMapping {
+     struct Options {
+         Options() {}
+ 
++        bool online_mode_ = true;  // Whether input arrives in real time.
+         bool is_in_slam_mode_ = true;  // 是否在slam模式下
+ 
+         /// 关键帧阈值
+@@ -82,6 +83,7 @@ class LaserMapping {
+ 
+     /// 获取关键帧
+     Keyframe::Ptr GetKeyframe() const { return last_kf_; }
++    bool FlushLastScan();
+ 
+     /// 获取激光的状态
+     NavState GetState() const { return state_point_; }
+@@ -126,6 +128,9 @@ class LaserMapping {
+ 
+     /// 创建关键帧
+     void MakeKF();
++    void MakeKF(const CloudPtr& scan, const NavState& state);
++    CloudPtr last_updated_scan_;
++    NavState last_updated_state_;
+     void UpdateIMUPrediction();
+ 
+    private:
+@@ -163,6 +168,8 @@ class LaserMapping {
+     std::vector<char> point_selected_surf_;  // selected points
+     std::vector<Vec4f> plane_coef_;          // plane coeffs
+ 
++    // Serializes LiDAR producers and the shared conversion scratch space.
++    std::mutex mtx_preprocess_;
+     std::mutex mtx_buffer_;
+     std::deque<double> time_buffer_;
+ 
+@@ -173,6 +180,11 @@ class LaserMapping {
+     bool keep_first_imu_estimation_ = false;    // 在没有建立地图前，是否要使用前几帧的IMU状态
+     double timediff_lidar_wrt_imu_ = 0.0;
+     double last_timestamp_lidar_ = 0;
++    double last_accepted_end_ = 0;
++    bool gap_guard_ = false;
++    double tilt_weight_ = 0;
++    Vec3d scan_up_ = Vec3d::Zero();
++    Vec3d up_map_ = Vec3d::Zero();
+     double lidar_end_time_ = 0;
+     double last_timestamp_imu_ = -1.0;
+     double first_lidar_time_ = 0.0;
+diff --git a/src/core/lio/pointcloud_preprocess.cc b/src/core/lio/pointcloud_preprocess.cc
+index 3094389420fb36ac7f473168aa31dd8cd393dfbc..12e4722f709598115904efba149634b951e9929c 100644
+--- a/src/core/lio/pointcloud_preprocess.cc
++++ b/src/core/lio/pointcloud_preprocess.cc
+@@ -1,4 +1,6 @@
+ #include "pointcloud_preprocess.h"
++#include <algorithm>
++#include <cmath>
+ #include <execution>
+ 
+ #include <glog/logging.h>
+@@ -109,11 +111,19 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
+         added_pt.z = pl_orig.points[i].z;
+         added_pt.intensity = pl_orig.points[i].intensity;
+ 
+-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
++        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;
++        if (sanitize_time_ && (!std::isfinite(range) || !std::isfinite(added_pt.timestamp) ||
++                               std::abs(added_pt.timestamp) > 250.0)) {
++            continue;
++        }
+ 
+         cloud_out_.points.push_back(added_pt);
+     }
+ 
++    if (sanitize_time_) {
++        std::sort(cloud_out_.begin(), cloud_out_.end(),
++                  [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; });
++    }
+     cloud_out_.width = cloud_out_.size();
+     cloud_out_.height = 1;
+     cloud_out_.is_dense = false;
+diff --git a/src/core/lio/pointcloud_preprocess.h b/src/core/lio/pointcloud_preprocess.h
+index b14dd4836f5c23cc98d050388bf50c14b6bfb693..e4df6675997528813fb7ce5830f0595888d193b0 100644
+--- a/src/core/lio/pointcloud_preprocess.h
++++ b/src/core/lio/pointcloud_preprocess.h
+@@ -40,6 +40,7 @@ class PointCloudPreprocess {
+     int &NumScans() { return num_scans_; }
+     int &PointFilterNum() { return point_filter_num_; }
+     float &TimeScale() { return time_scale_; }
++    bool sanitize_time_ = false;  // Set by the M20 front end only.
+     LidarType GetLidarType() const { return lidar_type_; }
+     void SetLidarType(LidarType lt) { lidar_type_ = lt; }
+ 
+diff --git a/src/core/localization/localization.cpp b/src/core/localization/localization.cpp
+index 462ee7c11126e26eb8e543ea0e19f7e3ca063a7d..b78e8ed7e7eb73b2f0faa0c5c422e62dc531c70d 100644
+--- a/src/core/localization/localization.cpp
++++ b/src/core/localization/localization.cpp
+@@ -40,6 +40,7 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
+     /// lidar odom前端
+     LaserMapping::Options opt_lio;
+     opt_lio.is_in_slam_mode_ = false;
++    opt_lio.online_mode_ = options_.online_mode_;
+ 
+     lio_ = std::make_shared<LaserMapping>(opt_lio);
+     if (!lio_->Init(yaml_path)) {
+diff --git a/src/core/loop_closing/loop_closing.cc b/src/core/loop_closing/loop_closing.cc
+index 671413142f9f2044764a96261e7d442c467ae97b..c12f4ff1995ec1a21c8e969015aae45732df71b9 100644
+--- a/src/core/loop_closing/loop_closing.cc
++++ b/src/core/loop_closing/loop_closing.cc
+@@ -1,3 +1,11 @@
++#include <unistd.h>
++#include <iomanip>
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <optional>
++#include <unordered_set>
++#include <pcl/kdtree/kdtree_flann.h>
+ //
+ // Created by xiang on 25-4-21.
+ //
+@@ -9,6 +17,7 @@
+ #include "utils/pointcloud_utils.h"
+ 
+ #include <pcl/common/transforms.h>
++#include <pcl/common/point_tests.h>
+ #include <pcl/registration/ndt.h>
+ 
+ #include "core/opti_algo/algo_select.h"
+@@ -20,6 +29,15 @@
+ 
+ namespace lightning {
+ 
++namespace {
++bool FiniteCloud(PointCloudType& cloud) {
++    cloud.erase(std::remove_if(cloud.begin(), cloud.end(), [](const PointType& p) {
++        return !pcl::isFinite(p);
++    }), cloud.end());
++    return !cloud.empty();
++}
++}  // namespace
++
+ LoopClosing::~LoopClosing() {
+     if (options_.online_mode_) {
+         kf_thread_.Quit();
+@@ -45,10 +63,24 @@ void LoopClosing::Init(const std::string yaml_path) {
+ 
+     if (!yaml_path.empty()) {
+         YAML_IO yaml(yaml_path);
++        const auto cfg = YAML::LoadFile(yaml_path)["loop_closing"];
++        options_.local_submaps_ = cfg["local_submaps"].as<bool>(true);
++        options_.finish_revisit_ = cfg["finish_revisit"].as<bool>(true);
++        options_.on_demand_ = cfg["on_demand"].as<bool>(true);
++        options_.min_overlap_ = cfg["min_overlap"].as<double>(0.35);
++        options_.loop_chi2_ = cfg["loop_chi2"].as<double>(12.592);
++        if (!(options_.min_overlap_ >= 0 && options_.min_overlap_ <= 1 &&
++              options_.loop_chi2_ > 0 && std::isfinite(options_.loop_chi2_))) {
++            throw std::invalid_argument("Invalid loop closure gate");
++        }
++        // EdgeSE3 uses quaternion imaginary parts (half-angle) for rotation.
++        info_motion_.bottomRightCorner<3, 3>() *= 4;
++        info_loops_.bottomRightCorner<3, 3>() *= 4;
++        options_.rk_loop_th_ = std::sqrt(options_.loop_chi2_);
+ 
+         options_.loop_kf_gap_ = yaml.GetValue<int>("loop_closing", "loop_kf_gap");
+         options_.loop_retry_kf_gap_ =
+-            YAML::LoadFile(yaml_path)["loop_closing"]["loop_retry_kf_gap"].as<int>(5);
++            cfg["loop_retry_kf_gap"].as<int>(5);
+         if (options_.loop_retry_kf_gap_ < 1) throw std::invalid_argument("loop_retry_kf_gap must be positive");
+         options_.min_id_interval_ = yaml.GetValue<int>("loop_closing", "min_id_interval");
+         options_.closest_id_th_ = yaml.GetValue<int>("loop_closing", "closest_id_th");
+@@ -56,12 +88,16 @@ void LoopClosing::Init(const std::string yaml_path) {
+         options_.ndt_score_th_ = yaml.GetValue<double>("loop_closing", "ndt_score_th");
+         options_.with_height_ = yaml.GetValue<bool>("loop_closing", "with_height");
+         options_.optimize_on_every_keyframe_ =
+-            YAML::LoadFile(yaml_path)["loop_closing"]["optimize_on_every_keyframe"].as<bool>(true);
++            cfg["optimize_on_every_keyframe"].as<bool>(true);
+     }
+ 
+     if (options_.online_mode_) {
+         LOG(INFO) << "loop closing module is running in online mode";
+-        kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) { HandleKF(kf); });
++        kf_thread_.SetProcFunc([this](Keyframe::Ptr kf) {
++            static thread_local const int priority = ::nice(5);
++            (void)priority;
++            HandleKF(kf);
++        });
+         kf_thread_.SetName("handle loop closure");
+         kf_thread_.SetMaxSize(std::numeric_limits<size_t>::max());
+         kf_thread_.Start();
+@@ -81,7 +117,13 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
+         return;
+     }
+ 
++    // A pending keyframe may have been created before the preceding solve finished.
++    if (last_kf_) {
++        kf->SetOptPose(last_kf_->GetOptPose() * (last_kf_->GetLIOPose().inverse() * kf->GetLIOPose()));
++    }
+     cur_kf_ = kf;
++    arc_.push_back(last_kf_ ? arc_.back() + (kf->GetLIOPose().translation() -
++                                            last_kf_->GetLIOPose().translation()).norm() : 0.0);
+     all_keyframes_.emplace_back(kf);
+ 
+     // 检测回环候选
+@@ -95,56 +137,96 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
+     ComputeLoopCandidates();
+ 
+     // 位姿图优化
+-    PoseOptimization();
++    AppendOdometry();
++    if (!options_.online_mode_ || !candidates_.empty() || anchors_.empty() || !TryRescue()) PoseOptimization();
+ 
+     last_kf_ = kf;
+ }
+ 
+-void LoopClosing::DetectLoopCandidates() {
++void LoopClosing::FinishPending() {
++    WaitUntilIdle();
++    if (!cur_kf_ || cur_kf_ == finalized_ || !options_.finish_revisit_) return;
+     candidates_.clear();
+-
+-    auto& kfs_mapping = all_keyframes_;
+-    Keyframe::Ptr check_first = nullptr;
+-
+-    if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+-        LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
+-        return;
+-    }
+-    if (last_attempt_kf_ && cur_kf_->GetID() - last_attempt_kf_->GetID() < options_.loop_retry_kf_gap_) {
+-        return;
++    if (last_attempt_kf_ != cur_kf_) {
++        DetectLoopCandidates(true);
++        ComputeLoopCandidates();
+     }
+-
+-    for (auto kf : kfs_mapping) {
+-        if (check_first != nullptr && abs(int(kf->GetID() - check_first->GetID())) <= options_.min_id_interval_) {
+-            // 同条轨迹内，跳过一定的ID区间
+-            continue;
+-        }
+-
+-        if (abs(int(kf->GetID() - cur_kf_->GetID())) < options_.closest_id_th_) {
+-            /// 在同一条轨迹中，如果间隔太近，就不考虑回环
+-            break;
++    // At shutdown there may be no later query to corroborate a recent revisit.
++    // Use a disjoint scan window and its own odometry prior for confirmation.
++    if (candidates_.empty() && !pending_.empty() && pending_.back().idx2_ == cur_kf_->GetID()) {
++        const auto& last = pending_.back();
++        for (int back : {3, 4}) {
++            const int j = static_cast<int>(last.idx2_) - back;
++            const int i = static_cast<int>(last.idx1_);
++            if (j - i < std::max(45, options_.closest_id_th_) || arc_[j] - arc_[i] < 100.0) continue;
++            LoopCandidate check(i, j);
++            check.Tij_ = all_keyframes_[i]->GetOptPose().inverse() * all_keyframes_[j]->GetOptPose();
++            ComputeForCandidate(check);
++            if (check.consistent_ && Compatible(check, last)) {
++                candidates_.push_back(check);
++                candidates_.push_back(last);
++                pending_.pop_back();
++                break;
++            }
+         }
++    }
++    PoseOptimization(true);
++    finalized_ = cur_kf_;
++}
+ 
+-        Vec3d dt = kf->GetOptPose().translation() - cur_kf_->GetOptPose().translation();
+-        double t2d = dt.head<2>().norm();  // x-y distance
+-        double range_th = options_.max_range_;
+-
+-        if (t2d < range_th) {
+-            LoopCandidate c(kf->GetID(), cur_kf_->GetID());
+-            c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+-
+-            candidates_.emplace_back(c);
+-            check_first = kf;
++void LoopClosing::DetectLoopCandidates(bool final) {
++    candidates_.clear();
++    anchors_.clear();
++    const int current = cur_kf_->GetID();
++    if (!final && last_attempt_kf_ && current - int(last_attempt_kf_->GetID()) < options_.loop_retry_kf_gap_) return;
++    const bool cooling = !final && last_loop_kf_ && current - int(last_loop_kf_->GetID()) <= options_.loop_kf_gap_;
++    const auto origin = cur_kf_->GetOptPose().translation();
++    std::vector<std::pair<double, int>> nearby;
++    for (int id = 0; id <= current - std::max(45, options_.closest_id_th_); ++id) {
++        if (arc_[current] - arc_[id] < 100.0) break;
++        const Vec3d d = all_keyframes_[id]->GetOptPose().translation() - origin;
++        const double distance = d.head<2>().norm();
++        if (distance >= options_.max_range_) continue;
++        if (cooling && (!options_.finish_revisit_ || distance > 10.0 || current - id < 2 * options_.closest_id_th_)) continue;
++        nearby.emplace_back(distance, id);
++    }
++    std::sort(nearby.begin(), nearby.end());
++    const size_t limit = options_.online_mode_ ? 8 : 2;
++    if (options_.online_mode_ && !final && nearby.size() > limit &&
++        std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
++        for (size_t k = limit; k < nearby.size() && anchors_.size() < 3; ++k) {
++            const int id = nearby[k].second;
++            if (std::any_of(nearby.begin(), nearby.begin() + limit,
++                            [id](const auto& p) { return std::abs(p.second - id) < 6; })) continue;
++            if (std::none_of(anchors_.begin(), anchors_.end(), [id](int a) { return std::abs(a - id) < 6; })) {
++                anchors_.push_back(id);
++            }
+         }
+     }
+-
+-    if (!candidates_.empty()) {
+-        last_attempt_kf_ = cur_kf_;
++    if (nearby.size() > limit) nearby.resize(limit);
++    size_t best_rank = 0;
++    std::optional<LoopCandidate> best;
++    for (size_t rank = 0; rank < nearby.size(); ++rank) {
++        const int id = nearby[rank].second;
++        LoopCandidate candidate(id, current);
++        candidate.Tij_ = all_keyframes_[id]->GetOptPose().inverse() * cur_kf_->GetOptPose();
++        ComputeForCandidate(candidate, options_.online_mode_ && rank >= 2);
++        if (candidate.ndt_score_ <= options_.ndt_score_th_ || !candidate.consistent_) continue;
++        if (!best || candidate.ndt_score_ > best->ndt_score_ ||
++            (candidate.ndt_score_ == best->ndt_score_ && candidate.overlap_ > best->overlap_)) {
++            best = candidate;
++            best_rank = rank + 1;
++        }
+     }
+-
+-    if (options_.verbose_ && !candidates_.empty()) {
+-        LOG(INFO) << "lc candi: " << candidates_.size();
++    if (best) {
++        candidates_.push_back(*best);
++        if (options_.online_mode_) {
++            LOG(INFO) << "DIAG_RANK " << best->idx1_ << " " << current << " " << best_rank;
++        }
+     }
++    last_attempt_kf_ = cur_kf_;
++    LOG(INFO) << "Loop search " << current << " final=" << final << " cooling=" << cooling
++              << " candidates=" << candidates_.size();
+ }
+ 
+ void LoopClosing::ComputeLoopCandidates() {
+@@ -153,12 +235,19 @@ void LoopClosing::ComputeLoopCandidates() {
+     }
+ 
+     // 执行计算
+-    std::for_each(candidates_.begin(), candidates_.end(), [this](LoopCandidate& c) { ComputeForCandidate(c); });
++    std::for_each(candidates_.begin(), candidates_.end(), [this](LoopCandidate& c) {
++        if (!c.registered_) ComputeForCandidate(c);
++    });
+     // 保存成功的候选
+     std::vector<LoopCandidate> succ_candidates;
+     for (const auto& lc : candidates_) {
+         LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_;
+-        if (lc.ndt_score_ > options_.ndt_score_th_) {
++        const auto prior = all_keyframes_[lc.idx1_]->GetOptPose().inverse() * cur_kf_->GetOptPose();
++        const auto err = lc.Tij_.inverse() * prior;
++        LOG(INFO) << "DIAG_PAIR " << std::setprecision(10) << lc.idx1_ << " " << lc.idx2_ << " " << lc.ndt_score_
++                  << " " << lc.Tij_.translation().z() << " " << lc.Tij_.so3().log().transpose()
++                  << " " << err.translation().norm() << " " << err.translation().z() << " " << err.so3().log().norm();
++        if (lc.ndt_score_ > options_.ndt_score_th_ && lc.consistent_) {
+             succ_candidates.emplace_back(lc);
+         }
+     }
+@@ -167,17 +256,212 @@ void LoopClosing::ComputeLoopCandidates() {
+         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
+     }
+ 
+-    candidates_.swap(succ_candidates);
++    candidates_.clear();
++    for (const auto& candidate : succ_candidates) Confirm(candidate);
++}
++
++bool LoopClosing::Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error) const {
++    const int gap = std::abs(int(a.idx2_) - int(b.idx2_));
++    if (gap < 2 || gap > 40 || std::abs(int(a.idx1_) - int(b.idx1_)) > 40) return false;
++    const auto motion = [this](size_t i, size_t j) {
++        return all_keyframes_[i]->GetLIOPose().inverse() * all_keyframes_[j]->GetLIOPose();
++    };
++    const SE3 recent = motion(a.idx2_, b.idx2_);
++    if (arc_[std::max(a.idx2_, b.idx2_)] - arc_[std::min(a.idx2_, b.idx2_)] < 2.0) return false;
++    const SE3 history = motion(b.idx1_, a.idx1_);
++    const SE3 cycle = a.Tij_ * recent * b.Tij_.inverse() * history;
++    const double length = arc_[std::max(a.idx2_, b.idx2_)] - arc_[std::min(a.idx2_, b.idx2_)] +
++                          arc_[std::max(a.idx1_, b.idx1_)] - arc_[std::min(a.idx1_, b.idx1_)];
++    const bool compatible = cycle.translation().norm() <= std::max(1.2, 0.03 * length) &&
++                            cycle.so3().log().norm() <= 3.0 * M_PI / 180.0;
++    if (compatible && error) {
++        error->trans = cycle.translation().norm();
++        error->deg = cycle.so3().log().norm() * 180.0 / M_PI;
++    }
++    if (compatible && options_.online_mode_ &&
++        std::none_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
++        if (a.forward_overlap_ < 0.70 || b.forward_overlap_ < 0.70) {
++            LOG(INFO) << "init_cov70 reject " << a.idx2_ << " " << b.idx2_;
++            return false;
++        }
++        const auto raw_angle = [&](const LoopCandidate& c) {
++            return (c.Tij_.inverse() * motion(c.idx1_, c.idx2_)).so3().log().norm();
++        };
++        constexpr double limit = 20.0 * M_PI / 180.0;
++        if (raw_angle(a) > limit || raw_angle(b) > limit) {
++            LOG(INFO) << "init_rot20 reject " << a.idx2_ << " " << b.idx2_;
++            return false;
++        }
++    }
++    return compatible;
++}
++
++Mat4f LoopClosing::CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source,
++                                 const Mat4f& seed) const {
++    constexpr double resolution = 0.8;
++    const auto cell = [](double x, double y) {
++        const auto ix = static_cast<int64_t>(std::floor(x / resolution));
++        const auto iy = static_cast<int64_t>(std::floor(y / resolution));
++        return (static_cast<uint64_t>(ix) << 32) | static_cast<uint32_t>(iy);
++    };
++    std::unordered_set<uint64_t> occupied;
++    occupied.reserve(target.size());
++    for (const auto& point : target) occupied.insert(cell(point.x, point.y));
++    const size_t source_stride = std::max<size_t>(1, source.size() / 1800);
++    struct Sample { double x; double y; };
++    std::vector<Sample> samples;
++    samples.reserve(source.size() / source_stride + 1);
++    for (size_t i = 0; i < source.size(); i += source_stride) samples.push_back({source[i].x, source[i].y});
++    const double seed_yaw = std::atan2(seed(1, 0), seed(0, 0));
++    const double seed_x = seed(0, 3), seed_y = seed(1, 3);
++    double best_x = seed_x, best_y = seed_y, best_yaw = seed_yaw;
++    double best_score = -1.0;
++    const auto search = [&](double center_x, double center_y, double center_yaw, double xy_radius,
++                            double xy_step, double yaw_radius, double yaw_step, double& out_x,
++                            double& out_y, double& out_yaw, double& out_score) {
++        out_score = -1.0;
++        const int xy_count = static_cast<int>(std::round(xy_radius / xy_step));
++        const int yaw_count = static_cast<int>(std::round(yaw_radius / yaw_step));
++        for (int yi = -yaw_count; yi <= yaw_count; ++yi) {
++            const double yaw = center_yaw + yi * yaw_step;
++            const double c = std::cos(yaw), s = std::sin(yaw);
++            for (int xi = -xy_count; xi <= xy_count; ++xi) {
++                for (int yj = -xy_count; yj <= xy_count; ++yj) {
++                    const double tx = center_x + xi * xy_step, ty = center_y + yj * xy_step;
++                    size_t hits = 0;
++                    for (const auto& point : samples) {
++                        if (occupied.find(cell(c * point.x - s * point.y + tx,
++                                                   s * point.x + c * point.y + ty)) != occupied.end()) ++hits;
++                    }
++                    const double score = static_cast<double>(hits) / std::max<size_t>(1, samples.size());
++                    if (score > out_score) {
++                        out_score = score; out_x = tx; out_y = ty; out_yaw = yaw;
++                    }
++                }
++            }
++        }
++    };
++    search(seed_x, seed_y, seed_yaw, 12.0, 2.0, 30.0 * M_PI / 180.0, 5.0 * M_PI / 180.0,
++           best_x, best_y, best_yaw, best_score);
++    double refined_x = best_x, refined_y = best_y, refined_yaw = best_yaw, refined_score = best_score;
++    search(best_x, best_y, best_yaw, 2.0, 0.5, 5.0 * M_PI / 180.0, 1.0 * M_PI / 180.0,
++           refined_x, refined_y, refined_yaw, refined_score);
++    Mat4f result = seed;
++    result.topLeftCorner<3, 3>() = Eigen::AngleAxisf(static_cast<float>(refined_yaw - seed_yaw),
++                                                   Eigen::Vector3f::UnitZ()) * seed.topLeftCorner<3, 3>();
++    result(0, 3) = static_cast<float>(refined_x); result(1, 3) = static_cast<float>(refined_y);
++    return result;
+ }
+ 
+-void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+-    LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
+-    const int submap_idx_range = 40;
++void LoopClosing::Confirm(const LoopCandidate& candidate) {
++    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& other) {
++        return other.idx2_ + 40 < candidate.idx2_;
++    }), pending_.end());
++    for (auto it = edge_loops_.rbegin(); it != edge_loops_.rend(); ++it) {
++        const auto& edge = *it;
++        if (edge->Level() != 0) continue;
++        LoopCandidate active(edge->GetVertex(0)->GetId(), edge->GetVertex(1)->GetId());
++        active.Tij_ = edge->GetMeasurement();
++        if (std::abs(int(active.idx2_) - int(candidate.idx2_)) >= 2 && Compatible(active, candidate)) {
++            candidates_.push_back(candidate);
++            return;
++        }
++    }
++    auto match = pending_.end();
++    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
++        if (!Compatible(*it, candidate)) continue;
++        constexpr double min_reverse = 0.15;
++        // Below this threshold the minimum is the reverse overlap only if forward clears it.
++        if (options_.online_mode_ && it->forward_overlap_ >= min_reverse && candidate.forward_overlap_ >= min_reverse &&
++            it->overlap_ < min_reverse && candidate.overlap_ < min_reverse &&
++            std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
++            LOG(INFO) << "PCM defer " << it->idx1_ << "->" << it->idx2_ << " " << candidate.idx1_ << "->"
++                      << candidate.idx2_ << " reverse=" << std::setprecision(17) << it->overlap_ << "/" << candidate.overlap_;
++            continue;
++        }
++        if (match == pending_.end() || it->ndt_score_ > match->ndt_score_) match = it;
++    }
++    if (match == pending_.end()) {
++        pending_.push_back(candidate);
++        return;
++    }
++    LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " " << candidate.idx2_;
++    candidates_.push_back(*match);
++    candidates_.push_back(candidate);
++    pending_.erase(match);
++}
++
++bool LoopClosing::SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle) {
++    for (const auto& r : batch) candidates_.push_back(r.edge);
++    const bool accepted = PoseOptimization(false, &batch, &cycle);
++    candidates_.clear();
++    if (!accepted) return false;
++    const auto used = [&](size_t j) {
++        return std::any_of(batch.begin(), batch.end(), [j](const Rescue& r) { return r.edge.idx2_ == j; });
++    };
++    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& c) {
++        return used(c.idx2_);
++    }), pending_.end());
++    rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
++        return used(r.edge.idx2_);
++    }), rescue_pending_.end());
++    return true;
++}
++
++bool LoopClosing::TryRescue() {
++    const auto j = cur_kf_->GetID();
++    // A regular pending match may already have consumed an older rescue query.
++    rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
++        return r.edge.idx2_ + 40 < j || std::any_of(edge_loops_.begin(), edge_loops_.end(), [&](const auto& e) {
++            return e->Level() == 0 && e->GetVertex(1)->GetId() == r.edge.idx2_;
++        });
++    }), rescue_pending_.end());
++    std::optional<Rescue> best;
++    for (size_t k = 0; k < anchors_.size(); ++k) {
++        const auto i = anchors_[k];
++        Rescue r{LoopCandidate(i, j), k};
++        auto& c = r.edge;
++        c.Tij_ = all_keyframes_[i]->GetOptPose().inverse() * cur_kf_->GetOptPose();
++        ComputeForCandidate(c, false, &r);
++        if (!c.consistent_ || !(c.ndt_score_ > options_.ndt_score_th_)) continue;
++        LOG(INFO) << "RESCUE gate " << i << "->" << j << " anchor_idx=" << k << " score=" << c.ndt_score_
++                  << " cov=" << c.forward_overlap_ << "/" << r.reverse << " Tij=" << c.Tij_.translation().norm()
++                  << " rot_raw=" << r.raw_deg << " rot_opt=" << r.opt_deg;
++        CycleError cycle;
++        bool direct = false;
++        for (const auto& e : edge_loops_) {
++            if (e->Level() != 0) continue;
++            LoopCandidate active(e->GetVertex(0)->GetId(), e->GetVertex(1)->GetId());
++            active.Tij_ = e->GetMeasurement();
++            if (Compatible(active, c, &cycle)) {
++                direct = true;
++                break;
++            }
++        }
++        if (direct && SolveRescue({r}, cycle)) return true;
++        if (!best || c.ndt_score_ > best->edge.ndt_score_) best = r;
++    }
++    if (!best) return false;
++    CycleError cycle;
++    for (const auto& prev : rescue_pending_) {
++        if (Compatible(prev.edge, best->edge, &cycle) && cycle.trans <= 1.5) {
++            return SolveRescue({prev, *best}, cycle);
++        }
++    }
++    rescue_pending_.push_back(*best);
++    return false;
++}
++
++void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, bool prior_only, Rescue* rescue) {
++    if (!rescue) LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
++    const int history_end = int(c.idx2_) - std::max(4, options_.closest_id_th_ / 2);
+     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
+ 
+-    auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
++    auto build_submap = [this, history_end](int given_id, bool build_in_world) -> CloudPtr {
+         CloudPtr submap(new PointCloudType);
+-        for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
++        const int radius = build_in_world ? 20 : 2;
++        const int end = build_in_world ? std::min(given_id + radius, history_end) : given_id;
++        for (int idx = -radius; idx + given_id <= end; idx += build_in_world ? 2 : 1) {
+             int id = idx + given_id;
+             if (id < 0 || id >= all_keyframes_.size()) {
+                 continue;
+@@ -200,7 +484,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+             }
+ 
+             CloudPtr cloud_trans(new PointCloudType);
++            if (!Twb.matrix().allFinite()) continue;
+             pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
++            if (!FiniteCloud(*cloud_trans)) continue;
+ 
+             *submap += *cloud_trans;
+         }
+@@ -209,14 +495,45 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+ 
+     auto submap_kf1 = build_submap(kf1->GetID(), true);
+ 
+-    CloudPtr submap_kf2 = kf2->GetCloud();
++    CloudPtr submap_kf2 = options_.local_submaps_ ? build_submap(c.idx2_, false) : kf2->GetCloud();
+ 
+     if (submap_kf1->empty() || submap_kf2->empty()) {
+         c.ndt_score_ = 0;
+         return;
+     }
+ 
+-    Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
++    if (!c.Tij_.matrix().allFinite() || !kf1->GetLIOPose().matrix().allFinite() ||
++        !kf2->GetLIOPose().matrix().allFinite()) return;
++    const SE3 prior = kf1->GetLIOPose() * c.Tij_;
++    Mat4f Tw2 = prior.matrix().cast<float>();
++    // Same-elevation seed for large vertical discrepancies. NDT still fits all six axes.
++    if (std::abs(prior.translation().z() - kf1->GetLIOPose().translation().z()) > 3.0) {
++        Tw2(2, 3) = kf1->GetLIOPose().translation().z();
++    }
++    // Map the optimized query orientation into the raw target submap, centered at the anchor.
++    if (rescue) Tw2.block<3, 1>(0, 3) = kf1->GetLIOPose().translation().cast<float>();
++    if (!Tw2.allFinite()) return;
++    if (prior_only) {
++        RefineCandidate(c, submap_kf1, submap_kf2, Tw2);
++        return;
++    }
++    const Mat4f bev = CoarseAlignBEV(*submap_kf1, *submap_kf2, Tw2);
++    if (rescue) {
++        if (bev.allFinite()) RefineCandidate(c, submap_kf1, submap_kf2, bev, rescue);
++        return;
++    }
++    // Ground occupancy can give a distant, ambiguous peak. Verify the odometry seed independently.
++    LoopCandidate alternative = c;
++    RefineCandidate(c, submap_kf1, submap_kf2, Tw2);
++    if (!bev.allFinite() || (bev - Tw2).norm() < 0.01) return;
++    RefineCandidate(alternative, submap_kf1, submap_kf2, bev);
++    if (alternative.consistent_ && (!c.consistent_ || alternative.ndt_score_ > c.ndt_score_)) c = alternative;
++}
++
++void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, const CloudPtr& submap_kf2,
++                                  Mat4f Tw2, Rescue* rescue) {
++    const auto& kf1 = all_keyframes_.at(c.idx1_);
++    const auto& kf2 = all_keyframes_.at(c.idx2_);
+ 
+     /// 不同分辨率下的匹配
+     CloudPtr output(new PointCloudType);
+@@ -232,30 +549,95 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+ 
+         ndt.setResolution(r);
+         rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
+-        rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
++        rough_map2 = VoxelGrid(submap_kf2, std::max(0.20, r * 0.1));
++        if (!FiniteCloud(*rough_map1) || !FiniteCloud(*rough_map2) ||
++            rough_map1->size() < 30 || rough_map2->size() < 30) {
++            c.ndt_score_ = 0;
++            return;
++        }
+         ndt.setInputTarget(rough_map1);
+         ndt.setInputSource(rough_map2);
+ 
+         ndt.align(*output, Tw2);
+         Tw2 = ndt.getFinalTransformation();
+ 
+-        c.ndt_score_ = ndt.getTransformationProbability();
++        if (!Tw2.allFinite() || !FiniteCloud(*output)) {
++            c.ndt_score_ = 0;
++            return;
++        }
++        c.ndt_score_ = ndt.hasConverged() ? ndt.getTransformationProbability() : 0;
+     }
+ 
+     Mat4d T = Tw2.cast<double>();
+     Quatd q(T.block<3, 3>(0, 0));
++    if (!std::isfinite(q.norm()) || q.norm() < 1e-8) return;
+     q.normalize();
+     Vec3d t = T.block<3, 1>(0, 3);
+ 
+     c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+-
+-    // pcl::io::savePCDFileBinaryCompressed(
+-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
+-    // pcl::io::savePCDFileBinaryCompressed(
+-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_tgt.pcd", *rough_map1);
++    c.registered_ = c.ndt_score_ > options_.ndt_score_th_;
++    const Mat3d relative_rotation = q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose();
++    const Vec3d gravity = Vec3d::UnitZ();
++    const double gravity_tilt = std::acos(std::clamp(gravity.dot(relative_rotation * gravity), -1.0, 1.0));
++    const Vec3d rotation_delta = SO3(relative_rotation).log();
++    if (!rescue) LOG(INFO) << "DIAG_REG " << c.idx1_ << " " << c.idx2_ << " score=" << c.ndt_score_
++              << " tilt=" << gravity_tilt << " rot=" << rotation_delta.norm();
++
++    if (c.ndt_score_ <= options_.ndt_score_th_) return;
++    pcl::KdTreeFLANN<PointType> tree;
++    tree.setInputCloud(rough_map1);
++    std::vector<int> ids(1);
++    std::vector<float> distances(1);
++    size_t tested = 0, hits = 0;
++    const size_t stride = std::max<size_t>(1, output->size() / 512);
++    for (size_t n = 0; n < output->size(); n += stride) {
++        if (pcl::isFinite((*output)[n]) &&
++            tree.nearestKSearch((*output)[n], 1, ids, distances) && distances[0] < 0.25) ++hits;
++        ++tested;
++    }
++    const double overlap = double(hits) / std::max<size_t>(1, tested);
++    pcl::KdTreeFLANN<PointType> source_tree;
++    // Query both directions in the same world frame. PointXYZIT does not initialize homogeneous padding.
++    source_tree.setInputCloud(output);
++    size_t reverse_hits = 0, reverse_tested = 0;
++    const size_t reverse_stride = std::max<size_t>(1, rough_map1->size() / 512);
++    for (size_t n = 0; n < rough_map1->size(); n += reverse_stride) {
++        const auto& point = (*rough_map1)[n];
++        if (pcl::isFinite(point) &&
++            source_tree.nearestKSearch(point, 1, ids, distances) && distances[0] < 0.25) ++reverse_hits;
++        ++reverse_tested;
++    }
++    const double reverse_overlap = double(reverse_hits) / std::max<size_t>(1, reverse_tested);
++    const SE3 odom_relative = kf1->GetLIOPose().inverse() * kf2->GetLIOPose();
++    const SE3 registration_relative = kf1->GetLIOPose().inverse() * SE3(q, t);
++    const double correction = (registration_relative.translation() - odom_relative.translation()).norm();
++    const double drift = correction / std::max(arc_[c.idx2_] - arc_[c.idx1_], 1e-3);
++    const double tilt_cos = (q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose())(2, 2);
++    c.overlap_ = std::min(overlap, reverse_overlap);
++    const double tilt_limit = overlap >= 0.70 && reverse_overlap >= 0.15 && drift <= 0.03 ? 8.0 : 5.0;
++    c.consistent_ = overlap >= options_.min_overlap_ && reverse_overlap >= 0.05 &&
++                    tilt_cos >= std::cos(tilt_limit * M_PI / 180.0) && drift <= 0.15;
++    if (options_.online_mode_) {
++        c.forward_overlap_ = overlap;
++        const SE3 opt = kf1->GetOptPose().inverse() * kf2->GetOptPose();
++        constexpr double limit = 25.0 * M_PI / 180.0;
++        c.consistent_ = c.consistent_ && c.Tij_.translation().norm() <= 18.0 &&
++                        (c.Tij_.inverse() * odom_relative).so3().log().norm() <= limit &&
++                        (c.Tij_.inverse() * opt).so3().log().norm() <= limit;
++        if (rescue) {
++            rescue->reverse = reverse_overlap;
++            rescue->raw_deg = rotation_delta.norm() * 180.0 / M_PI;
++            rescue->opt_deg = (c.Tij_.inverse() * opt).so3().log().norm() * 180.0 / M_PI;
++        } else if (!c.consistent_) {
++            LOG(INFO) << "DIAG_REJECT " << c.idx1_ << " " << c.idx2_ << " tij=" << c.Tij_.translation().norm()
++                      << " opt_deg=" << (c.Tij_.inverse() * opt).so3().log().norm() * 180.0 / M_PI;
++        }
++    }
++    if (!rescue) LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " overlap=" << overlap
++              << " reverse=" << reverse_overlap << " drift=" << drift << " accepted=" << c.consistent_;
+ }
+ 
+-void LoopClosing::PoseOptimization() {
++void LoopClosing::AppendOdometry() {
+     auto v = std::make_shared<miao::VertexSE3>();
+     v->SetId(cur_kf_->GetID());
+     v->SetEstimate(cur_kf_->GetOptPose());
+@@ -290,7 +672,9 @@ void LoopClosing::PoseOptimization() {
+         optimizer_->AddEdge(e);
+     }
+ 
+-    /// 回环的约束
++}
++
++bool LoopClosing::PoseOptimization(bool final, const std::vector<Rescue>* batch, const CycleError* cycle) {
+     for (auto& c : candidates_) {
+         auto e = std::make_shared<miao::EdgeSE3>();
+         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
+@@ -307,14 +691,16 @@ void LoopClosing::PoseOptimization() {
+     }
+ 
+     if (optimizer_->GetEdges().empty()) {
+-        return;
++        return false;
+     }
+ 
+     // Odometry-only vertices already start at the relative-pose solution.
+-    if (!options_.optimize_on_every_keyframe_ && candidates_.empty()) {
+-        return;
++    if (candidates_.empty() && !options_.with_height_ &&
++        (options_.on_demand_ || !options_.optimize_on_every_keyframe_) && (!final || edge_loops_.empty())) {
++        return false;
+     }
+ 
++    const auto started = std::chrono::steady_clock::now();
+     optimizer_->InitializeOptimization();
+     optimizer_->SetVerbose(false);
+ 
+@@ -322,6 +708,58 @@ void LoopClosing::PoseOptimization() {
+     before_solve.reserve(kf_vert_.size());
+     for (const auto& vertex : kf_vert_) before_solve.push_back(vertex->Estimate());
+     optimizer_->Optimize(20);
++    bool online_resolved = false;
++    if (options_.online_mode_ && !final && !candidates_.empty()) {
++        const size_t first = edge_loops_.size() - candidates_.size();
++        if (batch) {
++            bool rollback = false;
++            for (size_t k = first; k < edge_loops_.size(); ++k) {
++                const double chi = edge_loops_[k]->Chi2();
++                if (!std::isfinite(chi) || chi > 12.592) rollback = true;
++            }
++            for (size_t k = 0; k < batch->size(); ++k) {
++                const auto& r = (*batch)[k];
++                const auto& c = r.edge;
++                LOG(INFO) << "RESCUE solve " << c.idx1_ << "->" << c.idx2_ << " anchor_idx=" << r.anchor
++                          << " path=" << batch->size() << " score=" << c.ndt_score_
++                          << " cov=" << c.forward_overlap_ << "/" << r.reverse << " Tij=" << c.Tij_.translation().norm()
++                          << " rot_raw=" << r.raw_deg << " rot_opt=" << r.opt_deg
++                          << " cycle_t=" << cycle->trans << " cycle_r=" << cycle->deg
++                          << " chi2=" << edge_loops_[first + k]->Chi2() << (rollback ? " rollback" : " accepted");
++            }
++            if (rollback) {
++                for (size_t k = first; k < edge_loops_.size(); ++k) edge_loops_[k]->SetLevel(1);
++                for (size_t k = 0; k < kf_vert_.size(); ++k) kf_vert_[k]->SetEstimate(before_solve[k]);
++                return false;
++            }
++        }
++        while (!batch) {
++            size_t worst = edge_loops_.size();
++            double peak = options_.loop_chi2_;
++            for (size_t i = first; i < edge_loops_.size(); ++i) {
++                const auto& edge = edge_loops_[i];
++                if (edge->Level() != 0) continue;
++                const double chi = edge->Chi2();
++                if (!std::isfinite(chi) || chi > peak) {
++                    worst = i;
++                    peak = chi;
++                    if (!std::isfinite(chi)) break;
++                }
++            }
++            if (worst == edge_loops_.size()) break;
++            LOG(INFO) << "online chi2 reject " << worst << " " << peak;
++            edge_loops_[worst]->SetLevel(1);
++            for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
++            optimizer_->InitializeOptimization();
++            optimizer_->Optimize(20);
++            online_resolved = true;
++        }
++    }
++    for (const auto& edge : edge_loops_) {
++        if (edge->GetVertex(1)->GetId() != cur_kf_->GetID()) continue;
++        LOG(INFO) << "DIAG_SOLVE " << std::setprecision(10) << edge->GetVertex(0)->GetId() << " "
++                  << cur_kf_->GetID() << " " << edge->Chi2() << " " << edge->GetError().head<3>().norm();
++    }
+     /// remove outliers
+     int cnt_outliers = 0;
+     bool rejected = false;
+@@ -334,19 +772,21 @@ void LoopClosing::PoseOptimization() {
+             continue;
+         }
+ 
+-        if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
++        if (final && (!std::isfinite(e->Chi2()) || e->Chi2() > options_.loop_chi2_)) {
+             e->SetLevel(1);
+             rejected = true;
+             cnt_outliers++;
+-        } else {
++        } else if (final) {
+             e->SetRobustKernel(nullptr);
+         }
+     }
+ 
+     // Publish/export a solution that no longer contains the rejected constraints.
+-    if (rejected) {
++    if (rejected || (!online_resolved && !candidates_.empty())) {
+         // Avoid retaining the free graph's gauge shift from a rejected solve.
+-        for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
++        if (rejected) {
++            for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
++        }
+         optimizer_->InitializeOptimization();
+         optimizer_->Optimize(20);
+     }
+@@ -361,6 +801,16 @@ void LoopClosing::PoseOptimization() {
+         LOG(INFO) << "loop outliers: " << cnt_outliers << "/" << edge_loops_.size();
+     }
+ 
++    for (const auto& edge : edge_loops_) {
++        const auto i=edge->GetVertex(0)->GetId(), j=edge->GetVertex(1)->GetId();
++        if (j != cur_kf_->GetID()) continue;
++        const auto rel = kf_vert_[i]->Estimate().inverse()*kf_vert_[j]->Estimate();
++        const auto err=edge->GetMeasurement().inverse()*rel;
++        LOG(INFO) << "DIAG_POST " << std::setprecision(10) << i << " " << j << " " << edge->Level() << " "
++                  << err.translation().norm() << " " << err.translation().z() << " " << err.so3().log().norm() << " "
++                  << (before_solve[j].translation()-before_solve[0].translation()).z() << " "
++                  << (kf_vert_[j]->Estimate().translation()-kf_vert_[0]->Estimate().translation()).z();
++    }
+     /// get results
+     for (auto& vert : kf_vert_) {
+         SE3 pose = vert->Estimate();
+@@ -371,10 +821,12 @@ void LoopClosing::PoseOptimization() {
+         loop_cb_();
+     }
+ 
++    LOG(INFO) << "Loop solve ms " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+     LOG(INFO) << "optimize finished, loops: " << edge_loops_.size();
+ 
+     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
+     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
++    return true;
+ }
+ 
+ }  // namespace lightning
+diff --git a/src/core/loop_closing/loop_closing.h b/src/core/loop_closing/loop_closing.h
+index 4e77ffbf0c37803eb52e97027109dda830ea3a13..5b52750b5e4b50c1101177855c24f992ca1097d3 100644
+--- a/src/core/loop_closing/loop_closing.h
++++ b/src/core/loop_closing/loop_closing.h
+@@ -41,6 +41,11 @@ class LoopClosing {
+ 
+         double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+ 
++        bool local_submaps_ = true;
++        bool finish_revisit_ = true;
++        bool on_demand_ = true;
++        double min_overlap_ = 0.35;
++        double loop_chi2_ = 12.592;  // Six residuals, nominal 95% gate.
+         bool with_height_ = true;
+         bool optimize_on_every_keyframe_ = true;
+         double height_noise_ = 0.1;
+@@ -53,6 +58,7 @@ class LoopClosing {
+ 
+     /// 向回环中添加一个关键帧
+     void AddKF(Keyframe::Ptr kf);
++    void FinishPending();
+     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+ 
+     /// 如果检测到新地回环并发生了优化，则调用回调
+@@ -62,16 +68,32 @@ class LoopClosing {
+    protected:
+     void HandleKF(Keyframe::Ptr kf);
+ 
+-    void DetectLoopCandidates();
++    void DetectLoopCandidates(bool final = false);
+ 
+     /// 计算回环候选位姿
+     void ComputeLoopCandidates();
+ 
+     /// 计算单个回环候选
+-    void ComputeForCandidate(LoopCandidate& c);
++    struct Rescue {
++        LoopCandidate edge;
++        size_t anchor;
++        double reverse = 0, raw_deg = 0, opt_deg = 0;
++    };
++    struct CycleError {
++        double trans = 0, deg = 0;
++    };
++    std::vector<int> anchors_;
++    std::vector<Rescue> rescue_pending_;
++    bool TryRescue();
++    bool SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle);
++    void ComputeForCandidate(LoopCandidate& c, bool prior_only = false, Rescue* rescue = nullptr);
++    void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed, Rescue* rescue = nullptr);
+ 
+     /// 优化位姿
+-    void PoseOptimization();
++    void AppendOdometry();
++    bool PoseOptimization(bool final = false, const std::vector<Rescue>* batch = nullptr,
++                          const CycleError* cycle = nullptr);
++    Keyframe::Ptr finalized_;
+ 
+     Options options_;
+ 
+@@ -81,6 +103,11 @@ class LoopClosing {
+     Keyframe::Ptr cur_kf_ = nullptr;
+     std::vector<Keyframe::Ptr> all_keyframes_;
+     std::vector<LoopCandidate> candidates_;
++    std::vector<double> arc_;
++    std::vector<LoopCandidate> pending_;
++    bool Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error = nullptr) const;
++    void Confirm(const LoopCandidate& candidate);
++    Mat4f CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source, const Mat4f& seed) const;
+ 
+     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
+ 
+diff --git a/src/core/system/slam.cc b/src/core/system/slam.cc
+index 1ee645486da0301f6b8f9bb9936556ea0b40d3c9..4b18a56204f33ff0499f3c6c1b2e6659de79d3bf 100644
+--- a/src/core/system/slam.cc
++++ b/src/core/system/slam.cc
+@@ -15,6 +15,9 @@
+ #include "wrapper/slam_recorder.h"
+ 
+ #include <yaml-cpp/yaml.h>
++#include <chrono>
++#include <atomic>
++#include <thread>
+ #include <filesystem>
+ #include <opencv2/opencv.hpp>
+ 
+@@ -23,7 +26,9 @@ namespace lightning {
+ SlamSystem::SlamSystem(lightning::SlamSystem::Options options) : options_(options) {}
+ 
+ bool SlamSystem::Init(const std::string& yaml_path) {
+-    lio_ = std::make_shared<LaserMapping>();
++    LaserMapping::Options lio_options;
++    lio_options.online_mode_ = options_.online_mode_;
++    lio_ = std::make_shared<LaserMapping>(lio_options);
+     if (!lio_->Init(yaml_path)) {
+         LOG(ERROR) << "failed to init lio module";
+         return false;
+@@ -95,40 +100,82 @@ bool SlamSystem::Init(const std::string& yaml_path) {
+         livox_topic_ = yaml["common"]["livox_lidar_topic"].as<std::string>();
+ 
+         auto imu_qos = rclcpp::QoS(rclcpp::KeepLast(1000));
+-        auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(16));
++        auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(64));
+         const auto reliability = yaml["common"]["sensor_qos"].as<std::string>("best_effort");
+         if (reliability == "best_effort") { imu_qos.best_effort(); lidar_qos.best_effort(); }
+         else if (reliability != "reliable") throw std::invalid_argument("sensor_qos must be reliable or best_effort");
+ 
++        // The LiDAR callback reports counters from both executors.
++        struct LossStats {
++            int64_t lidar = 0;
++            std::atomic<int64_t> imu{0};
++            std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++            void Report() const {
++                LOG(INFO) << "DIAG_QOS lidar_lost=" << lidar << " imu_lost=" << imu.load();
++            }
++            ~LossStats() { Report(); }
++        };
++        auto losses = std::make_shared<LossStats>();
++        rclcpp::SubscriptionOptions imu_options, lidar_options;
++        lidar_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
++        lidar_options.callback_group = lidar_group_;
++        imu_options.event_callbacks.message_lost_callback = [losses](rclcpp::QOSMessageLostInfo& event) {
++            losses->imu += event.total_count_change;
++        };
++        lidar_options.event_callbacks.message_lost_callback = [losses](rclcpp::QOSMessageLostInfo& event) {
++            losses->lidar += event.total_count_change;
++        };
+         imu_sub_ = node_->create_subscription<sensor_msgs::msg::Imu>(
+-            imu_topic_, imu_qos, [this](sensor_msgs::msg::Imu::SharedPtr msg) {
++            imu_topic_, imu_qos, [this](sensor_msgs::msg::Imu::ConstSharedPtr msg) {
+                 console::ReceivedImu();
+-                IMUPtr imu = std::make_shared<IMU>();
+-                imu->timestamp = ToSec(msg->header.stamp);
+-                imu->linear_acceleration =
+-                    Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+-                imu->angular_velocity =
+-                    Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
+-
+-                sensor_queue_.AddMessage([this, imu]() { ProcessIMU(imu); }, sizeof(IMU) + 128);
+-            });
++                sensor_queue_.AddMessage([this, msg]() {
++                    IMUPtr imu = std::make_shared<IMU>();
++                    imu->timestamp = ToSec(msg->header.stamp);
++                    const auto& q = msg->orientation;
++                    imu->SetAttitude(Quatd(q.w, q.x, q.y, q.z), msg->orientation_covariance[0]);
++                    imu->linear_acceleration =
++                        Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
++                    imu->angular_velocity =
++                        Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
++                    ProcessIMU(imu);
++                }, sizeof(*msg) + msg->header.frame_id.size() + 128);
++            }, imu_options);
+ 
+         cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
+-            cloud_topic_, lidar_qos, [this](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
++            cloud_topic_, lidar_qos, [this, losses](sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
++                std::lock_guard<std::mutex> lock(lidar_save_mutex_);
++                const auto arrival = std::chrono::steady_clock::now();
+                 console::ReceivedLidar();
+-                sensor_queue_.AddMessage([this, cloud]() { ProcessLidar(cloud); }, cloud->data.size() + sizeof(*cloud) + 256);
+-            });
++                if (arrival - losses->last >= std::chrono::seconds(100)) {
++                    losses->last = arrival;
++                    losses->Report();
++                }
++                sensor_queue_.AddMessage([this, cloud, arrival]() {
++                    const auto delay = std::chrono::steady_clock::now() - arrival;
++                    LOG(INFO) << "Queue us Lidar " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
++                    ProcessLidar(cloud);
++                }, cloud->data.size() + sizeof(*cloud) + 256);
++            }, lidar_options);
+ 
+         livox_sub_ = node_->create_subscription<livox_ros_driver2::msg::CustomMsg>(
+             livox_topic_, lidar_qos, [this](livox_ros_driver2::msg::CustomMsg ::SharedPtr cloud) {
++                const auto arrival = std::chrono::steady_clock::now();
+                 console::ReceivedLidar();
+-                sensor_queue_.AddMessage([this, cloud]() { ProcessLidar(cloud); },
++                sensor_queue_.AddMessage([this, cloud, arrival]() {
++                    const auto delay = std::chrono::steady_clock::now() - arrival;
++                    LOG(INFO) << "Queue us Lidar " << std::chrono::duration_cast<std::chrono::microseconds>(delay).count();
++                    ProcessLidar(cloud);
++                },
+                                         cloud->points.size() * sizeof(cloud->points[0]) + sizeof(*cloud) + 128);
+             });
+ 
+         savemap_service_ = node_->create_service<SaveMapService>(
+             "lightning/save_map", [this](SaveMapService::Request::SharedPtr req,
+-                                         SaveMapService::Response::SharedPtr res) { SaveMap(req, res); });
++                                         SaveMapService::Response::SharedPtr res) {
++                // Keep LiDAR enqueue excluded throughout the queue drain and snapshot.
++                std::lock_guard<std::mutex> lock(lidar_save_mutex_);
++                SaveMap(req, res);
++            });
+ 
+         sensor_queue_.SetName("sensor input");
+         sensor_queue_.SetMaxSize(4096);
+@@ -178,7 +225,8 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
+ 
+ bool SlamSystem::SaveMap(const std::string& path) {
+     sensor_queue_.WaitUntilIdle();
+-    if (lc_) lc_->WaitUntilIdle();
++    if (lc_ && lio_->FlushLastScan()) HandleLidarResult(false);
++    if (lc_) lc_->FinishPending();
+     if (lio_->GetAllKeyframes().empty()) {
+         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
+         return false;
+@@ -356,7 +404,18 @@ void SlamSystem::HandleLidarResult(bool updated) {
+ 
+ void SlamSystem::Spin() {
+     if (options_.online_mode_ && node_ != nullptr) {
+-        spin(node_);
++        rclcpp::executors::SingleThreadedExecutor lidar_executor;
++        lidar_executor.add_callback_group(lidar_group_, node_->get_node_base_interface());
++        std::thread lidar_thread([&] { lidar_executor.spin(); });
++        try {
++            spin(node_);
++        } catch (...) {
++            lidar_executor.cancel();
++            lidar_thread.join();
++            throw;
++        }
++        lidar_executor.cancel();
++        lidar_thread.join();
+     }
+ }
+ 
+diff --git a/src/core/system/slam.h b/src/core/system/slam.h
+index 8d489996537e66f91f51284d1f7b12fc9714c376..42d8326094aa8743864911b040bb1c95b529d863 100644
+--- a/src/core/system/slam.h
++++ b/src/core/system/slam.h
+@@ -7,6 +7,7 @@
+ #define LIGHTNING_SLAM_H
+ 
+ #include <rclcpp/rclcpp.hpp>
++#include <mutex>
+ #include <sensor_msgs/msg/imu.hpp>
+ #include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <string>
+@@ -108,6 +109,8 @@ class SlamSystem {
+ 
+     /// 实时模式下的ros2 node, subscribers
+     rclcpp::Node::SharedPtr node_;
++    rclcpp::CallbackGroup::SharedPtr lidar_group_;
++    std::mutex lidar_save_mutex_;
+     std::shared_ptr<OnlineVisualization> rviz_;
+     std::string imu_topic_;
+     std::string cloud_topic_;
+diff --git a/src/wrapper/bag_io.h b/src/wrapper/bag_io.h
+index dd8f2aef4c981352aebc076263d8194234cb4629..70957d4283b35083ae1d6460330ae177dbb10e63 100644
+--- a/src/wrapper/bag_io.h
++++ b/src/wrapper/bag_io.h
+@@ -95,6 +95,8 @@ class RosbagIO {
+ 
+             IMUPtr imu = std::make_shared<IMU>();
+             imu->timestamp = ToSec(msg->header.stamp);
++            const auto& q = msg->orientation;
++            imu->SetAttitude(Quatd(q.w, q.x, q.y, q.z), msg->orientation_covariance[0]);
+ 
+             /// NOTE: 如果需要乘重力，请修改此处
+             imu->linear_acceleration =
+diff --git a/src/wrapper/slam_recorder.cc b/src/wrapper/slam_recorder.cc
+index ec400c4400d5d5837a76bec14ee7b20d366fb67b..39d1bcfc82b5e10b62bd0b22d4408285614f148a 100644
+--- a/src/wrapper/slam_recorder.cc
++++ b/src/wrapper/slam_recorder.cc
+@@ -51,7 +51,7 @@ struct SlamRecorder::Impl {
+         YAML::Node status;
+         {
+             std::lock_guard<std::mutex> lock(mutex);
+-            status["format_version"] = 1;
++            status["format_version"] = 2;
+             status["state"] = complete ? "complete" : (failure.empty() ? "recording" : "incomplete");
+             status["complete"] = complete;
+             status["error"] = failure;
+@@ -102,7 +102,7 @@ struct SlamRecorder::Impl {
+                 {
+                     std::lock_guard<std::mutex> lock(mutex);
+                     ++written;
+-                    imu_written += input->imu.size() / 7;
++                    imu_written += input->imu.size() / 10;
+                     points_written += input->point_time_ms.size();
+                     if (written == 1) first_time = input->lidar_begin_time;
+                     last_time = input->lidar_end_time;
+@@ -163,11 +163,11 @@ void SlamRecorder::Record(const MeasureGroup& input) noexcept {
+     try {
+         if (!input.scan_ || !FiniteTime(input.lidar_begin_time_) || !FiniteTime(input.lidar_end_time_))
+             throw std::runtime_error("invalid synchronized scan");
+-        const size_t bytes = sizeof(Input) + input.scan_->size() * 24 + input.imu_.size() * 56;
++        const size_t bytes = sizeof(Input) + input.scan_->size() * 24 + input.imu_.size() * 80;
+         if (bytes > out.limit || out.pending_bytes > out.limit - bytes)
+             throw std::runtime_error("disk writer fell behind the bounded recording buffer");
+         auto message = std::make_shared<Input>();
+-        message->version = 1;
++        message->version = 2;
+         message->sequence = out.consumed - 1;
+         message->lidar_begin_time = input.lidar_begin_time_;
+         message->lidar_end_time = input.lidar_end_time_;
+@@ -177,11 +177,12 @@ void SlamRecorder::Record(const MeasureGroup& input) noexcept {
+             message->xyzi.insert(message->xyzi.end(), {p.x, p.y, p.z, p.intensity});
+             message->point_time_ms.push_back(p.timestamp);
+         }
+-        message->imu.reserve(input.imu_.size() * 7);
++        message->imu.reserve(input.imu_.size() * 10);
+         for (const auto& imu : input.imu_) {
+             message->imu.insert(message->imu.end(), {imu->timestamp,
+                 imu->linear_acceleration.x(), imu->linear_acceleration.y(), imu->linear_acceleration.z(),
+-                imu->angular_velocity.x(), imu->angular_velocity.y(), imu->angular_velocity.z()});
++                imu->angular_velocity.x(), imu->angular_velocity.y(), imu->angular_velocity.z(),
++                imu->up_body.x(), imu->up_body.y(), imu->up_body.z()});
+         }
+         out.queue.push_back(std::move(message));
+         out.pending_bytes += bytes;
+@@ -212,7 +213,8 @@ bool SlamRecorder::Finish() {
+ }
+ 
+ MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input) {
+-    if (input.version != 1 || input.xyzi.size() % 4 || input.imu.size() % 7 ||
++    const size_t stride = input.version == 1 ? 7 : 10;
++    if ((input.version != 1 && input.version != 2) || input.xyzi.size() % 4 || input.imu.size() % stride ||
+         input.xyzi.size() / 4 != input.point_time_ms.size() ||
+         !FiniteTime(input.lidar_begin_time) || !FiniteTime(input.lidar_end_time) ||
+         input.lidar_end_time < input.lidar_begin_time)
+@@ -227,11 +229,12 @@ MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input) {
+         p.x = input.xyzi[4*i]; p.y = input.xyzi[4*i+1]; p.z = input.xyzi[4*i+2];
+         p.intensity = input.xyzi[4*i+3]; p.timestamp = input.point_time_ms[i];
+     }
+-    for (size_t i = 0; i < input.imu.size(); i += 7) {
++    for (size_t i = 0; i < input.imu.size(); i += stride) {
+         auto imu = std::make_shared<IMU>();
+         imu->timestamp = input.imu[i];
+         imu->linear_acceleration = Vec3d(input.imu[i+1], input.imu[i+2], input.imu[i+3]);
+         imu->angular_velocity = Vec3d(input.imu[i+4], input.imu[i+5], input.imu[i+6]);
++        if (input.version == 2) imu->up_body = Vec3d(input.imu[i+7], input.imu[i+8], input.imu[i+9]);
+         group.imu_.push_back(imu);
+     }
+     return group;
