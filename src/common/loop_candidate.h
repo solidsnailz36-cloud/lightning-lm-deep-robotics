@@ -24,6 +24,7 @@ struct LoopCandidate {
     double ndt_score_ = 0.0;
     double overlap_ = 0.0;
     double forward_overlap_ = 0.0;
+    double reverse_overlap_ = 0.0;  // Diagnostic only.
     bool registered_ = false;
 };
 

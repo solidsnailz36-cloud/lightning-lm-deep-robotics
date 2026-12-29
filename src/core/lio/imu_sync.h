@@ -11,7 +11,7 @@
 namespace lightning {
 
 // Acquisition-time contract: IMUs may arrive up to 50 ms behind the newest
-// sample. Only that closed prefix (including the right bracket) is consumable.
+// sample. The closed right bracket seals coverage; only samples <= end are consumed.
 // This bounds reordering; it does not assert that the sensor has no sample gaps.
 class ImuSync {
  public:
@@ -66,8 +66,6 @@ class ImuSync {
             last_taken_ = buffer_.front()->timestamp;
             buffer_.pop_front();
         }
-        // Peek, don't consume: the next scan needs this original right anchor.
-        if (!buffer_.empty() && buffer_.front()->timestamp <= watermark) out.push_back(buffer_.front());
         sealed_ = std::max(sealed_, end);
         if (reason == Reason::Covered) ++counts.covered;
         else if (reason == Reason::Missing) ++counts.missing;

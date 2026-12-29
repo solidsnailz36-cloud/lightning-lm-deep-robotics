@@ -39,6 +39,7 @@ struct Trial {
         lio.SetInputCallback([this](const MeasureGroup& input) {
             std::vector<double> row{input.lidar_begin_time_, input.lidar_end_time_};
             for (const auto& imu : input.imu_) {
+                assert(imu->timestamp <= input.lidar_end_time_);
                 row.push_back(imu->timestamp);
                 for (int k = 0; k < 3; ++k) row.push_back(imu->angular_velocity[k]);
                 for (int k = 0; k < 3; ++k) row.push_back(imu->linear_acceleration[k]);

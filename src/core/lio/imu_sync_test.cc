@@ -43,15 +43,17 @@ static Result Replay(double delay, bool reorder) {
             assert(reason == ImuSync::Reason::Covered);
             std::vector<double> signature{group.lidar_begin_time_, group.lidar_end_time_};
             for (const auto& imu : group.imu_) {
+                assert(imu->timestamp <= group.lidar_end_time_);
                 signature.push_back(imu->timestamp);
                 signature.push_back(imu->angular_velocity.z());
             }
             result.groups.push_back(signature);
             group.scan_.reset(new PointCloudType());
             CloudPtr deskew(new PointCloudType());
+            const bool initialized = process.IsIMUInited();
             process.Process(group, state, deskew);
             result.coast += process.CoastTime();
-            assert(state.GetX().timestamp_ == group.lidar_end_time_);
+            if (initialized) assert(state.GetX().timestamp_ == group.lidar_end_time_);
             result.states.push_back(state.GetX());
             scans.pop_front();
         }
@@ -96,8 +98,18 @@ int main(int, char** argv) {
         std::cout << "delay=" << trial.first << " reorder=" << trial.second << " groups=" << delayed.groups.size()
                   << " position=" << max_position << " rotation=" << max_rotation << " coast=" << delayed.coast << '\n';
     }
-    ImuSync sync;
+    ImuSync boundary;
     std::deque<IMUPtr> group;
+    assert(boundary.Push(Sample(1.0)) && boundary.Push(Sample(1.04)));
+    assert(boundary.Take(1.02, 1.1, 1, true, false, group) == ImuSync::Reason::Pending);
+    assert(boundary.Push(Sample(1.1)));
+    assert(boundary.Take(1.02, 1.1, 1, true, false, group) == ImuSync::Reason::Covered);
+    assert(group.size() == 1 && group.front()->timestamp == 1.0);
+    assert(boundary.Buffer().front()->timestamp == 1.04);
+    assert(boundary.Take(1.04, 1.1, 1, true, false, group) == ImuSync::Reason::Covered);
+    assert(group.size() == 1 && group.front()->timestamp == 1.04);
+    std::cout << "coverage seal and <=end consumption PASS\n";
+    ImuSync sync;
     assert(sync.Push(Sample(20)));
     assert(!sync.Push(Sample(20)) && sync.counts.duplicate == 1);
     assert(sync.Push(Sample(20.1)));

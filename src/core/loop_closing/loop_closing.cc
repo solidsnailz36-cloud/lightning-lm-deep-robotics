@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <unordered_set>
 #include <pcl/kdtree/kdtree_flann.h>
 //
@@ -29,6 +30,42 @@
 namespace lightning {
 
 namespace {
+// Shared diagnostic budget; never gates algorithm work.
+bool LoopDiagnosticLine(const LoopClosing* owner, size_t current, size_t site) {
+    static thread_local const LoopClosing* previous_owner = nullptr;
+    static thread_local size_t last = 0, lines = 0;
+    if (owner != previous_owner) { previous_owner = owner; last = 0; lines = 0; }
+    if ((current / 5) % 3 != site) return false;
+    if (lines >= 199 || (lines && current < last + 5)) return false;
+    last = current;
+    ++lines;
+    return true;
+}
+
+std::string PendingMiss(const LoopCandidate& candidate, const std::vector<LoopCandidate>& pending,
+                        const std::vector<Keyframe::Ptr>& keyframes, const std::vector<double>& arc) {
+    const LoopCandidate* best = nullptr;
+    double best_rotation = std::numeric_limits<double>::infinity(), best_translation = 0;
+    for (const auto& prev : pending) {
+        const int gap = std::abs(int(prev.idx2_) - int(candidate.idx2_));
+        if (gap < 2 || gap > 40 || std::abs(int(prev.idx1_) - int(candidate.idx1_)) > 40 ||
+            arc[std::max(prev.idx2_, candidate.idx2_)] - arc[std::min(prev.idx2_, candidate.idx2_)] < 2.0)
+            continue;
+        const SE3 recent = keyframes[prev.idx2_]->GetLIOPose().inverse() * keyframes[candidate.idx2_]->GetLIOPose();
+        const SE3 history = keyframes[candidate.idx1_]->GetLIOPose().inverse() * keyframes[prev.idx1_]->GetLIOPose();
+        const SE3 cycle = prev.Tij_ * recent * candidate.Tij_.inverse() * history;
+        const double rotation = cycle.so3().log().norm() * 180.0 / M_PI;
+        if (!best || rotation < best_rotation || (rotation == best_rotation && prev.idx2_ > best->idx2_)) {
+            best = &prev; best_rotation = rotation; best_translation = cycle.translation().norm();
+        }
+    }
+    if (!best) return "no_window_pair";
+    std::ostringstream message;
+    message << "best_prev=" << best->idx1_ << "->" << best->idx2_
+            << " ct=" << best_translation << " cr=" << best_rotation;
+    return message.str();
+}
+
 bool FiniteCloud(PointCloudType& cloud) {
     cloud.erase(std::remove_if(cloud.begin(), cloud.end(), [](const PointType& p) {
         return !pcl::isFinite(p);
@@ -208,6 +245,7 @@ void LoopClosing::DetectLoopCandidates(bool final) {
     if (nearby.size() > limit) nearby.resize(limit);
     std::optional<LoopCandidate> best;
     std::optional<LoopCandidate> backup;
+    size_t best_rank = 0;
     for (size_t rank = 0; rank < nearby.size(); ++rank) {
         const int id = nearby[rank].second;
         LoopCandidate candidate(id, current);
@@ -218,6 +256,7 @@ void LoopClosing::DetectLoopCandidates(bool final) {
             (candidate.ndt_score_ == best->ndt_score_ && candidate.overlap_ > best->overlap_)) {
             if (!options_.online_mode_) backup = best;
             best = candidate;
+            best_rank = rank;
         } else if (!options_.online_mode_) {
             backup = candidate;
         }
@@ -225,6 +264,13 @@ void LoopClosing::DetectLoopCandidates(bool final) {
     if (best) {
         candidates_.push_back(*best);
         if (backup) candidates_.push_back(*backup);
+        if (LoopDiagnosticLine(this, current, 0)) {
+            std::ostringstream message;
+            message << "Loop cand " << current << " primary=" << best->idx1_ << " score=" << best->ndt_score_
+                    << " cov=" << best->forward_overlap_ << "/" << best->reverse_overlap_ << " rank=" << best_rank;
+            if (backup) message << " backup=" << backup->idx1_ << "/" << backup->ndt_score_;
+            LOG(INFO) << message.str();
+        }
     }
     last_attempt_kf_ = cur_kf_;
     LOG(INFO) << "Loop search " << current << " final=" << final << " cooling=" << cooling
@@ -404,6 +450,9 @@ bool LoopClosing::Confirm(const LoopCandidate& candidate) {
         }
     }
     if (match == pending_.end()) {
+        if (!pending_.empty() && LoopDiagnosticLine(this, candidate.idx2_, 1))
+            LOG(INFO) << "Confirm miss " << candidate.idx1_ << "->" << candidate.idx2_ << " "
+                      << PendingMiss(candidate, pending_, all_keyframes_, arc_);
         return false;
     }
     LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " " << candidate.idx2_
@@ -490,6 +539,12 @@ bool LoopClosing::MatchRescueCandidates(std::vector<Rescue> gated) {
         }
     }
     const auto& best = gated.front();
+    if (!rescue_pending_.empty() && LoopDiagnosticLine(this, best.edge.idx2_, 2)) {
+        std::vector<LoopCandidate> previous;
+        for (const auto& rescue : rescue_pending_) previous.push_back(rescue.edge);
+        LOG(INFO) << "Rescue miss " << best.edge.idx1_ << "->" << best.edge.idx2_ << " "
+                  << PendingMiss(best.edge, previous, all_keyframes_, arc_);
+    }
     rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
         return r.edge.idx2_ == best.edge.idx2_;
     }), rescue_pending_.end());
@@ -654,6 +709,7 @@ void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, 
     const double correction = (registration_relative.translation() - odom_relative.translation()).norm();
     const double drift = correction / std::max(arc_[c.idx2_] - arc_[c.idx1_], 1e-3);
     const double tilt_cos = (q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose())(2, 2);
+    c.reverse_overlap_ = reverse_overlap;
     c.overlap_ = std::min(overlap, reverse_overlap);
     const double tilt_limit = overlap >= 0.70 && reverse_overlap >= 0.15 && drift <= 0.03 ? 8.0 : 5.0;
     c.consistent_ = overlap >= options_.min_overlap_ && reverse_overlap >= 0.05 &&
