@@ -5,6 +5,8 @@
 #include <condition_variable>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <thread>
+#include <fstream>
+#include "core/lio/imu_sync.h"
 
 #include "common/eigen_types.h"
 #include "common/imu.h"
@@ -58,7 +60,9 @@ class LaserMapping {
     /// init without ros
     bool Init(const std::string &config_yaml);
 
-    bool Run(bool quiet_sync = false);
+    bool Run(bool quiet_sync = false, bool drain = false);
+    size_t PendingScans() const { return lidar_buffer_.size(); }
+    void ReportSync();
     // Internal debug replay bypasses sensor filtering/synchronization exactly once.
     bool RunSynchronized(const MeasureGroup& input);
     using InputCallback = std::function<void(const MeasureGroup&)>;
@@ -106,8 +110,10 @@ class LaserMapping {
     CloudPtr GetGlobalMap(bool use_lio_pose, bool use_voxel = true, float res = 0.1);
 
    private:
+    friend struct LaserMappingSyncTest;
     // sync lidar with imu
-    bool SyncPackages();
+    bool SyncPackages(bool drain);
+    void WriteRawState();
 
     void ObsModel(NavState &s, ESKF::CustomObservationModel &obs);
 
@@ -174,7 +180,11 @@ class LaserMapping {
     std::deque<double> time_buffer_;
 
     std::deque<PointCloudType::Ptr> lidar_buffer_;
-    std::deque<lightning::IMUPtr> imu_buffer_;
+    ImuSync imu_sync_;
+    ImuSync::Reason sync_reason_ = ImuSync::Reason::Covered;
+    std::ofstream raw_states_;
+    uint64_t coast_scans_ = 0;
+    double coast_seconds_ = 0;
 
     /// options
     bool keep_first_imu_estimation_ = false;    // 在没有建立地图前，是否要使用前几帧的IMU状态

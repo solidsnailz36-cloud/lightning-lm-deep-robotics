@@ -159,6 +159,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 
         livox_sub_ = node_->create_subscription<livox_ros_driver2::msg::CustomMsg>(
             livox_topic_, lidar_qos, [this](livox_ros_driver2::msg::CustomMsg ::SharedPtr cloud) {
+                std::lock_guard<std::mutex> lock(lidar_save_mutex_);
                 const auto arrival = std::chrono::steady_clock::now();
                 console::ReceivedLidar();
                 sensor_queue_.AddMessage([this, cloud, arrival]() {
@@ -190,6 +191,10 @@ bool SlamSystem::Init(const std::string& yaml_path) {
 
 SlamSystem::~SlamSystem() {
     sensor_queue_.Quit();
+    if (lio_) {
+        ProcessBufferedLidar(true, true);
+        lio_->ReportSync();
+    }
     FinishRecording();
     LOG(INFO) << "SLAM input: lidar=" << lidar_messages_ << ", imu=" << imu_messages_;
     if (lc_) lc_->WaitUntilIdle();
@@ -224,8 +229,19 @@ void SlamSystem::SaveMap(const SaveMapService::Request::SharedPtr request,
 }
 
 bool SlamSystem::SaveMap(const std::string& path) {
-    sensor_queue_.WaitUntilIdle();
-    if (lc_ && lio_->FlushLastScan()) HandleLidarResult(false);
+    // Serialize final synchronization with sensor processing. SaveMap's service
+    // callback excludes LiDAR producers while this input barrier is drained.
+    const auto finish = [this]() {
+        ProcessBufferedLidar(true, true);
+        if (lc_ && lio_->FlushLastScan()) HandleLidarResult(false);
+        lio_->ReportSync();
+    };
+    if (options_.online_mode_) {
+        sensor_queue_.AddMessage(finish);
+        sensor_queue_.WaitUntilIdle();
+    } else {
+        finish();
+    }
     if (lc_) lc_->FinishPending();
     if (lio_->GetAllKeyframes().empty()) {
         LOG(ERROR) << "No keyframes to save; provide LiDAR and IMU data first";
@@ -332,7 +348,7 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
     lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    ProcessBufferedLidar(true);
 }
 
 void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud) {
@@ -351,9 +367,12 @@ void SlamSystem::ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr
     ProcessBufferedLidar();
 }
 
-void SlamSystem::ProcessBufferedLidar(bool quiet_sync) {
-    const bool updated = lio_->Run(quiet_sync);
-    HandleLidarResult(updated);
+void SlamSystem::ProcessBufferedLidar(bool quiet_sync, bool drain) {
+    do {
+        const auto pending = lio_->PendingScans();
+        HandleLidarResult(lio_->Run(quiet_sync, drain));
+        if (lio_->PendingScans() >= pending) break;
+    } while (lio_->PendingScans() != 0);
 }
 
 void SlamSystem::ProcessRecordedInput(const MeasureGroup& input) {

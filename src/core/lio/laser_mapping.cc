@@ -1,7 +1,7 @@
-#include <chrono>
 #include <pcl/common/transforms.h>
 #include <yaml-cpp/yaml.h>
 #include <fstream>
+#include <cstdlib>
 
 #include "common/options.h"
 #include "core/lightning_math.hpp"
@@ -41,6 +41,13 @@ bool LaserMapping::Init(const std::string &config_yaml) {
     eskf_options.use_aa_ = use_aa_;
     kf_.Init(eskf_options);
 
+    if (const char* path = std::getenv("LIGHTNING_RAW_SE3")) {
+        if (*path) {
+            raw_states_.open(path, std::ios::out | std::ios::trunc);
+            if (!raw_states_) { LOG(ERROR) << "Cannot open LIGHTNING_RAW_SE3: " << path; return false; }
+            raw_states_ << "scan_end,x,y,z,qx,qy,qz,qw,sync_reason,coast_seconds,coast_reason\n";
+        }
+    }
     return true;
 }
 
@@ -164,14 +171,13 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
     double timestamp = imu->timestamp;
 
     UL lock(mtx_buffer_);
-    if (gap_guard_ && (!std::isfinite(timestamp) || !imu->linear_acceleration.allFinite() ||
-                       !imu->angular_velocity.allFinite() || timestamp <= last_timestamp_imu_)) {
-        LOG(WARNING) << "Rejected invalid or stale IMU";
+    const auto overflow = imu_sync_.counts.imu_overflow;
+    if (!imu_sync_.Push(imu)) {
+        LOG_EVERY_N(WARNING, 200) << "Rejected IMU: invalid/duplicate/outside 50 ms reorder boundary";
         return;
     }
-    if (timestamp < last_timestamp_imu_) {
-        LOG(WARNING) << "imu loop back, clear buffer";
-        imu_buffer_.clear();
+    if (imu_sync_.counts.imu_overflow != overflow) {
+        LOG_EVERY_N(ERROR, 200) << "IMU synchronization queue overflow";
     }
 
     if (p_imu_->IsIMUInited() && !flg_first_scan_) {
@@ -190,24 +196,38 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
         }
     }
 
-    last_timestamp_imu_ = timestamp;
-
-    imu_buffer_.emplace_back(imu);
-    if (imu_buffer_.size() > 2000) {
-        imu_buffer_.pop_front();
-        LOG_EVERY_N(ERROR, 200) << "IMU synchronization queue overflow: check LiDAR input and timestamps";
-    }
+    last_timestamp_imu_ = imu_sync_.Newest();
 }
 
-bool LaserMapping::Run(bool quiet_sync) {
-    if (!SyncPackages()) {
-        // Asynchronous inputs normally wait here for IMU coverage; this is not
-        // a sensor failure. Actual timestamp/queue failures have their own warnings.
+bool LaserMapping::Run(bool quiet_sync, bool drain) {
+    if (!SyncPackages(drain)) {
         if (!quiet_sync) LOG(INFO) << "Waiting for synchronized LiDAR/IMU input";
         return false;
     }
+    const bool updated = RunSynchronized(measures_);
+    if (p_imu_->CoastTime() > 0) { ++coast_scans_; coast_seconds_ += p_imu_->CoastTime(); }
+    WriteRawState();
+    return updated;
+}
 
-    return RunSynchronized(measures_);
+void LaserMapping::WriteRawState() {
+    if (!raw_states_.is_open() || !p_imu_->IsIMUInited()) return;
+    const auto state = kf_.GetX();
+    const auto q = state.rot_.unit_quaternion();
+    raw_states_ << std::setprecision(17) << lidar_end_time_ << ',' << state.pos_.x() << ',' << state.pos_.y()
+                << ',' << state.pos_.z() << ',' << q.x() << ',' << q.y() << ',' << q.z() << ',' << q.w()
+                << ',' << ImuSync::Name(sync_reason_) << ',' << p_imu_->CoastTime() << ',' << p_imu_->CoastReason() << '\n';
+}
+
+void LaserMapping::ReportSync() {
+    if (raw_states_.is_open()) raw_states_.flush();
+    const auto& c = imu_sync_.counts;
+    LOG(INFO) << "LIO sync: accepted=" << c.accepted << " reordered=" << c.reordered
+              << " duplicate=" << c.duplicate << " late=" << c.late << " invalid=" << c.invalid
+              << " imu_overflow=" << c.imu_overflow << " covered=" << c.covered << " missing=" << c.missing
+              << " pressure=" << c.pressure << " drained=" << c.drained << " dropped=" << c.dropped
+              << " pending=" << lidar_buffer_.size() << " coast_scans=" << coast_scans_
+              << " coast_seconds=" << coast_seconds_;
 }
 
 bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
@@ -291,7 +311,6 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     const double missing = p_imu_->MissingImuTime();
     const bool blind_turn = gap > 0.0 && missing > 0.08;
     if (gap >= 0.8 || blind_turn) {
-        const auto started = std::chrono::steady_clock::now();
         const bool short_gap = gap < 0.8;
         const int stride = short_gap ? std::max(1, (cur_pts + 127) / 128) : std::max(1, cur_pts / 256);
         auto seed = kf_.GetX();
@@ -322,7 +341,6 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         if (short_gap) {
             const int samples = (cur_pts + stride - 1) / stride;
             const bool search = initial < 0.50 * samples;
-            double applied_deg = 0.0;
             if (search) {
                 const auto sweep = [&](double degrees, int steps) {
                     const auto center = seed;
@@ -336,14 +354,9 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
                 sweep(6.0, 3);
                 sweep(2.0, 2);
                 if (best > std::max(0.15 * samples, initial * 1.30)) {
-                    applied_deg = (seed.rot_ * kf_.GetX().rot_.inverse()).log().z() * 180.0 / M_PI;
                     kf_.ChangeX(seed);
                 }
             }
-            const auto elapsed = std::chrono::steady_clock::now() - started;
-            LOG(INFO) << "DIAG_YAW " << int(search) << " "
-                      << std::chrono::duration<double, std::milli>(elapsed).count() << " " << initial << " " << best
-                      << " " << applied_deg << " " << std::setprecision(16) << lidar_end_time_;
         } else {
             // A turn during a joint outage may put distant returns outside the local voxel neighborhood.
             if (blind_turn) {
@@ -411,14 +424,19 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
             scan_up_.setZero();
             if (tilt_weight_ > 0 && !measures_.imu_.empty()) {
-                const auto& sample = *measures_.imu_.back();
-                const double age = lidar_end_time_ - sample.timestamp;
-                if (age >= 0 && age < 0.015 && std::abs(sample.up_body.squaredNorm() - 1.0) < 0.01) {
-                    // Rotate body up to scan end using only the last available angular velocity.
-                    const Vec3d up = SO3::exp((old_state.bg_ - sample.angular_velocity) * age) * sample.up_body;
-                    const Vec3d measured = old_state.rot_ * up;
-                    if (up_map_.isZero()) up_map_ = measured;
-                    if (measured.dot(up_map_) > 0.98) scan_up_ = up;
+                auto sample_it = measures_.imu_.end();
+                while (sample_it != measures_.imu_.begin() && (*(sample_it - 1))->timestamp > lidar_end_time_)
+                    --sample_it;
+                if (sample_it != measures_.imu_.begin()) {
+                    const auto& sample = **(sample_it - 1);
+                    const double age = lidar_end_time_ - sample.timestamp;
+                    if (age >= 0 && age < 0.015 && std::abs(sample.up_body.squaredNorm() - 1.0) < 0.01) {
+                        // Rotate body up to scan end using only the last available angular velocity.
+                        const Vec3d up = SO3::exp((old_state.bg_ - sample.angular_velocity) * age) * sample.up_body;
+                        const Vec3d measured = old_state.rot_ * up;
+                        if (up_map_.isZero()) up_map_ = measured;
+                        if (measured.dot(up_map_) > 0.98) scan_up_ = up;
+                    }
                 }
             }
             kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
@@ -441,15 +459,6 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
                 LOG(INFO) << "set state as prediction";
             }
-
-            LOG(INFO) << "DIAG_FRAME " << std::setprecision(16) << lidar_end_time_ << " "
-                      << std::setprecision(8) << old_state.pos_.transpose() << " " << old_state.vel_.transpose()
-                      << " " << state_point_.pos_.transpose() << " " << state_point_.vel_.transpose()
-                      << " " << effect_feat_num_ << " " << recovering << " " << rejected;
-            SE3 delta = old_state.GetPose().inverse() * state_point_.GetPose();
-            LOG(INFO) << "delta norm: " << delta.translation().norm() << ", " << delta.so3().log().norm() * 180 / M_PI;
-
-            // LOG(INFO) << "old yaw: " << old_state.rot_.angleZ() << ", new: " << state_point_.rot_.angleZ();
 
             state_point_.timestamp_ = measures_.lidar_end_time_;
             euler_cur_ = state_point_.rot_;
@@ -503,7 +512,7 @@ void LaserMapping::UpdateIMUPrediction() {
     // This pose is at scan end, which can lie between two IMU samples. Starting
     // from the preceding IMU timestamp would integrate that partial span twice.
     kf_imu_.SetTime(lidar_end_time_);
-    for (const auto &imu : imu_buffer_) {
+    for (const auto &imu : imu_sync_.Buffer()) {
         const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
         if (dt > 0) {
             p_imu_->PredictLatest(kf_imu_, dt, *imu);
@@ -641,19 +650,8 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
         "Preprocess (Standard)");
 }
 
-bool LaserMapping::SyncPackages() {
-    // A missing/late IMU stream must not retain clouds indefinitely.
-    while (lidar_buffer_.size() > 32) {
-        lidar_buffer_.pop_front();
-        time_buffer_.pop_front();
-        lidar_pushed_ = false;
-        LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
-    }
-    // A second complete scan bounds the wait without using a wall-clock timeout.
-    const bool can_coast = gap_guard_ && p_imu_->IsIMUInited() && lidar_buffer_.size() >= 2;
-    if (lidar_buffer_.empty() || (imu_buffer_.empty() && !can_coast)) {
-        return false;
-    }
+bool LaserMapping::SyncPackages(bool drain) {
+    if (lidar_buffer_.empty()) return false;
 
     /*** push a lidar scan ***/
     if (!lidar_pushed_) {
@@ -679,24 +677,25 @@ bool LaserMapping::SyncPackages() {
         lidar_pushed_ = true;
     }
 
-    if (last_timestamp_imu_ < lidar_end_time_ && !can_coast) {
-        return false;
-    }
-
-    /*** push imu_ data, and pop from imu_ buffer ***/
-    measures_.imu_.clear();
-    while (!imu_buffer_.empty() && imu_buffer_.front()->timestamp <= lidar_end_time_) {
-        measures_.imu_.push_back(imu_buffer_.front());
-        imu_buffer_.pop_front();
-    }
+    const auto& latest = lidar_buffer_.back();
+    const double latest_end = time_buffer_.back() + (latest->empty() ? lidar_mean_scantime_ :
+                                                   latest->back().timestamp * 1e-3);
+    sync_reason_ = imu_sync_.Take(lidar_end_time_, latest_end, lidar_buffer_.size(),
+                                 gap_guard_ && p_imu_->IsIMUInited(), drain, measures_.imu_);
+    if (sync_reason_ == ImuSync::Reason::Pending) return false;
 
     lidar_buffer_.pop_front();
     time_buffer_.pop_front();
     lidar_pushed_ = false;
-
-    // LOG(INFO) << "sync: " << std::setprecision(14) << measures_.lidar_begin_time_ << ", " <<
-    // measures_.lidar_end_time_;
-
+    if (sync_reason_ != ImuSync::Reason::Covered) {
+        LOG_EVERY_N(WARNING, 20) << "Degraded LIO sync: " << ImuSync::Name(sync_reason_)
+                                << " scan_end=" << std::setprecision(17) << lidar_end_time_;
+        if (!p_imu_->IsIMUInited() || !gap_guard_) {
+            ++imu_sync_.counts.dropped;
+            LOG_EVERY_N(WARNING, 20) << "Discard uncovered scan: IMU coast unavailable";
+            return false;
+        }
+    }
     return true;
 }
 

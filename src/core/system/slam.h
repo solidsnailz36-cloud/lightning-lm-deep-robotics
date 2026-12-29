@@ -88,7 +88,7 @@ class SlamSystem {
     /// ros端保存地图的实现
     void SaveMap(const SaveMapService::Request::SharedPtr request, SaveMapService::Response::SharedPtr response);
 
-    void ProcessBufferedLidar(bool quiet_sync = false);
+    void ProcessBufferedLidar(bool quiet_sync = false, bool drain = false);
     void HandleLidarResult(bool updated);
     size_t lidar_messages_ = 0, imu_messages_ = 0;
     AsyncMessageProcess<std::function<void()>> sensor_queue_;

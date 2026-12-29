@@ -5,6 +5,8 @@
 #ifndef LIGHTNING_LOOP_CLOSING_H
 #define LIGHTNING_LOOP_CLOSING_H
 
+#include <optional>
+
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/async_message_process.h"
@@ -85,6 +87,7 @@ class LoopClosing {
     std::vector<int> anchors_;
     std::vector<Rescue> rescue_pending_;
     bool TryRescue();
+    bool MatchRescueCandidates(std::vector<Rescue> gated);
     bool SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle);
     void ComputeForCandidate(LoopCandidate& c, bool prior_only = false, Rescue* rescue = nullptr);
     void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed, Rescue* rescue = nullptr);
@@ -106,7 +109,12 @@ class LoopClosing {
     std::vector<double> arc_;
     std::vector<LoopCandidate> pending_;
     bool Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error = nullptr) const;
-    void Confirm(const LoopCandidate& candidate);
+    bool Confirm(const LoopCandidate& candidate);
+    void LogLoopStats() const;
+    std::optional<size_t> rescue_attempt_j_;
+    size_t rescue_gates_ = 0, rescue_attempts_ = 0, rescue_admitted_ = 0, rescue_rollbacks_ = 0;
+    size_t offline_top2_attempts_ = 0;
+    std::vector<LoopCandidate> offline_backups_;
     Mat4f CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source, const Mat4f& seed) const;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;

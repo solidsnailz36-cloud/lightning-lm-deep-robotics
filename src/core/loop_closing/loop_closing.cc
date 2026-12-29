@@ -1,5 +1,4 @@
 #include <unistd.h>
-#include <iomanip>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -42,6 +41,7 @@ LoopClosing::~LoopClosing() {
     if (options_.online_mode_) {
         kf_thread_.Quit();
     }
+    LogLoopStats();
 }
 
 void LoopClosing::Init(const std::string yaml_path) {
@@ -49,6 +49,7 @@ void LoopClosing::Init(const std::string yaml_path) {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
+    config.parallel_ = false;
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
     info_motion_.setIdentity();
@@ -171,6 +172,7 @@ void LoopClosing::FinishPending() {
         }
     }
     PoseOptimization(true);
+    LogLoopStats();
     finalized_ = cur_kf_;
 }
 
@@ -204,8 +206,8 @@ void LoopClosing::DetectLoopCandidates(bool final) {
         }
     }
     if (nearby.size() > limit) nearby.resize(limit);
-    size_t best_rank = 0;
     std::optional<LoopCandidate> best;
+    std::optional<LoopCandidate> backup;
     for (size_t rank = 0; rank < nearby.size(); ++rank) {
         const int id = nearby[rank].second;
         LoopCandidate candidate(id, current);
@@ -214,15 +216,15 @@ void LoopClosing::DetectLoopCandidates(bool final) {
         if (candidate.ndt_score_ <= options_.ndt_score_th_ || !candidate.consistent_) continue;
         if (!best || candidate.ndt_score_ > best->ndt_score_ ||
             (candidate.ndt_score_ == best->ndt_score_ && candidate.overlap_ > best->overlap_)) {
+            if (!options_.online_mode_) backup = best;
             best = candidate;
-            best_rank = rank + 1;
+        } else if (!options_.online_mode_) {
+            backup = candidate;
         }
     }
     if (best) {
         candidates_.push_back(*best);
-        if (options_.online_mode_) {
-            LOG(INFO) << "DIAG_RANK " << best->idx1_ << " " << current << " " << best_rank;
-        }
+        if (backup) candidates_.push_back(*backup);
     }
     last_attempt_kf_ = cur_kf_;
     LOG(INFO) << "Loop search " << current << " final=" << final << " cooling=" << cooling
@@ -241,12 +243,6 @@ void LoopClosing::ComputeLoopCandidates() {
     // 保存成功的候选
     std::vector<LoopCandidate> succ_candidates;
     for (const auto& lc : candidates_) {
-        LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_;
-        const auto prior = all_keyframes_[lc.idx1_]->GetOptPose().inverse() * cur_kf_->GetOptPose();
-        const auto err = lc.Tij_.inverse() * prior;
-        LOG(INFO) << "DIAG_PAIR " << std::setprecision(10) << lc.idx1_ << " " << lc.idx2_ << " " << lc.ndt_score_
-                  << " " << lc.Tij_.translation().z() << " " << lc.Tij_.so3().log().transpose()
-                  << " " << err.translation().norm() << " " << err.translation().z() << " " << err.so3().log().norm();
         if (lc.ndt_score_ > options_.ndt_score_th_ && lc.consistent_) {
             succ_candidates.emplace_back(lc);
         }
@@ -257,7 +253,24 @@ void LoopClosing::ComputeLoopCandidates() {
     }
 
     candidates_.clear();
-    for (const auto& candidate : succ_candidates) Confirm(candidate);
+    if (succ_candidates.empty()) return;
+    const auto& primary = succ_candidates.front();
+    bool confirmed = Confirm(primary);
+    if (!confirmed && !options_.online_mode_ && succ_candidates.size() > 1 &&
+        succ_candidates[1].idx1_ != primary.idx1_ && succ_candidates[1].idx2_ == primary.idx2_) {
+        ++offline_top2_attempts_;
+        confirmed = Confirm(succ_candidates[1]);
+        if (confirmed) {
+            offline_backups_.push_back(succ_candidates[1]);
+            LOG(INFO) << "Loop Top2 backup " << succ_candidates[1].idx1_ << "->" << primary.idx2_;
+        }
+    }
+    if (!options_.online_mode_) {
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& c) {
+            return c.idx2_ == primary.idx2_;
+        }), pending_.end());
+    }
+    if (!confirmed) pending_.push_back(primary);
 }
 
 bool LoopClosing::Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error) const {
@@ -353,49 +366,67 @@ Mat4f LoopClosing::CoarseAlignBEV(const PointCloudType& target, const PointCloud
     return result;
 }
 
-void LoopClosing::Confirm(const LoopCandidate& candidate) {
+bool LoopClosing::Confirm(const LoopCandidate& candidate) {
     pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& other) {
         return other.idx2_ + 40 < candidate.idx2_;
     }), pending_.end());
+    if (!options_.online_mode_ && std::any_of(edge_loops_.begin(), edge_loops_.end(), [&](const auto& edge) {
+        return edge->Level() == 0 && size_t(edge->GetVertex(1)->GetId()) == candidate.idx2_;
+    })) return true;
     for (auto it = edge_loops_.rbegin(); it != edge_loops_.rend(); ++it) {
         const auto& edge = *it;
         if (edge->Level() != 0) continue;
         LoopCandidate active(edge->GetVertex(0)->GetId(), edge->GetVertex(1)->GetId());
         active.Tij_ = edge->GetMeasurement();
-        if (std::abs(int(active.idx2_) - int(candidate.idx2_)) >= 2 && Compatible(active, candidate)) {
+        CycleError cycle;
+        if (std::abs(int(active.idx2_) - int(candidate.idx2_)) >= 2 && Compatible(active, candidate, &cycle)) {
+            LOG(INFO) << "Loop confirm active " << candidate.idx1_ << "->" << candidate.idx2_
+                      << " cycle_t=" << cycle.trans << " cycle_r=" << cycle.deg;
             candidates_.push_back(candidate);
-            return;
+            return true;
         }
     }
     auto match = pending_.end();
+    CycleError match_cycle;
     for (auto it = pending_.begin(); it != pending_.end(); ++it) {
-        if (!Compatible(*it, candidate)) continue;
+        CycleError cycle;
+        if (!Compatible(*it, candidate, &cycle)) continue;
         constexpr double min_reverse = 0.15;
         // Below this threshold the minimum is the reverse overlap only if forward clears it.
         if (options_.online_mode_ && it->forward_overlap_ >= min_reverse && candidate.forward_overlap_ >= min_reverse &&
             it->overlap_ < min_reverse && candidate.overlap_ < min_reverse &&
             std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
-            LOG(INFO) << "PCM defer " << it->idx1_ << "->" << it->idx2_ << " " << candidate.idx1_ << "->"
-                      << candidate.idx2_ << " reverse=" << std::setprecision(17) << it->overlap_ << "/" << candidate.overlap_;
             continue;
         }
-        if (match == pending_.end() || it->ndt_score_ > match->ndt_score_) match = it;
+        if (match == pending_.end() || it->ndt_score_ > match->ndt_score_) {
+            match = it;
+            match_cycle = cycle;
+        }
     }
     if (match == pending_.end()) {
-        pending_.push_back(candidate);
-        return;
+        return false;
     }
-    LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " " << candidate.idx2_;
+    LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " " << candidate.idx2_
+              << " cycle_t=" << match_cycle.trans << " cycle_r=" << match_cycle.deg;
     candidates_.push_back(*match);
     candidates_.push_back(candidate);
     pending_.erase(match);
+    return true;
 }
 
 bool LoopClosing::SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle) {
+    const size_t j = cur_kf_->GetID();
+    if (!candidates_.empty() || (rescue_attempt_j_ && *rescue_attempt_j_ == j)) return false;
+    rescue_attempt_j_ = j;
+    ++rescue_attempts_;
     for (const auto& r : batch) candidates_.push_back(r.edge);
     const bool accepted = PoseOptimization(false, &batch, &cycle);
     candidates_.clear();
-    if (!accepted) return false;
+    if (!accepted) {
+        ++rescue_rollbacks_;
+        return false;
+    }
+    rescue_admitted_ += batch.size();
     const auto used = [&](size_t j) {
         return std::any_of(batch.begin(), batch.end(), [j](const Rescue& r) { return r.edge.idx2_ == j; });
     };
@@ -416,7 +447,7 @@ bool LoopClosing::TryRescue() {
             return e->Level() == 0 && e->GetVertex(1)->GetId() == r.edge.idx2_;
         });
     }), rescue_pending_.end());
-    std::optional<Rescue> best;
+    std::vector<Rescue> gated;
     for (size_t k = 0; k < anchors_.size(); ++k) {
         const auto i = anchors_[k];
         Rescue r{LoopCandidate(i, j), k};
@@ -424,6 +455,7 @@ bool LoopClosing::TryRescue() {
         c.Tij_ = all_keyframes_[i]->GetOptPose().inverse() * cur_kf_->GetOptPose();
         ComputeForCandidate(c, false, &r);
         if (!c.consistent_ || !(c.ndt_score_ > options_.ndt_score_th_)) continue;
+        ++rescue_gates_;
         LOG(INFO) << "RESCUE gate " << i << "->" << j << " anchor_idx=" << k << " score=" << c.ndt_score_
                   << " cov=" << c.forward_overlap_ << "/" << r.reverse << " Tij=" << c.Tij_.translation().norm()
                   << " rot_raw=" << r.raw_deg << " rot_opt=" << r.opt_deg;
@@ -438,17 +470,30 @@ bool LoopClosing::TryRescue() {
                 break;
             }
         }
-        if (direct && SolveRescue({r}, cycle)) return true;
-        if (!best || c.ndt_score_ > best->edge.ndt_score_) best = r;
+        if (direct) return SolveRescue({r}, cycle);
+        gated.push_back(r);
     }
-    if (!best) return false;
+    return MatchRescueCandidates(std::move(gated));
+}
+
+bool LoopClosing::MatchRescueCandidates(std::vector<Rescue> gated) {
+    if (gated.empty() || (rescue_attempt_j_ && *rescue_attempt_j_ == cur_kf_->GetID())) return false;
+    std::stable_sort(gated.begin(), gated.end(), [](const Rescue& a, const Rescue& b) {
+        return a.edge.ndt_score_ > b.edge.ndt_score_;
+    });
     CycleError cycle;
-    for (const auto& prev : rescue_pending_) {
-        if (Compatible(prev.edge, best->edge, &cycle) && cycle.trans <= 1.5) {
-            return SolveRescue({prev, *best}, cycle);
+    for (const auto& current : gated) {
+        for (const auto& prev : rescue_pending_) {
+            if (Compatible(prev.edge, current.edge, &cycle) && cycle.trans <= 1.5) {
+                return SolveRescue({prev, current}, cycle);
+            }
         }
     }
-    rescue_pending_.push_back(*best);
+    const auto& best = gated.front();
+    rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
+        return r.edge.idx2_ == best.edge.idx2_;
+    }), rescue_pending_.end());
+    rescue_pending_.push_back(best);
     return false;
 }
 
@@ -577,11 +622,7 @@ void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, 
     c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
     c.registered_ = c.ndt_score_ > options_.ndt_score_th_;
     const Mat3d relative_rotation = q.toRotationMatrix() * kf2->GetLIOPose().so3().matrix().transpose();
-    const Vec3d gravity = Vec3d::UnitZ();
-    const double gravity_tilt = std::acos(std::clamp(gravity.dot(relative_rotation * gravity), -1.0, 1.0));
     const Vec3d rotation_delta = SO3(relative_rotation).log();
-    if (!rescue) LOG(INFO) << "DIAG_REG " << c.idx1_ << " " << c.idx2_ << " score=" << c.ndt_score_
-              << " tilt=" << gravity_tilt << " rot=" << rotation_delta.norm();
 
     if (c.ndt_score_ <= options_.ndt_score_th_) return;
     pcl::KdTreeFLANN<PointType> tree;
@@ -628,13 +669,8 @@ void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, 
             rescue->reverse = reverse_overlap;
             rescue->raw_deg = rotation_delta.norm() * 180.0 / M_PI;
             rescue->opt_deg = (c.Tij_.inverse() * opt).so3().log().norm() * 180.0 / M_PI;
-        } else if (!c.consistent_) {
-            LOG(INFO) << "DIAG_REJECT " << c.idx1_ << " " << c.idx2_ << " tij=" << c.Tij_.translation().norm()
-                      << " opt_deg=" << (c.Tij_.inverse() * opt).so3().log().norm() * 180.0 / M_PI;
         }
     }
-    if (!rescue) LOG(INFO) << "DIAG_GATE " << c.idx1_ << " " << c.idx2_ << " overlap=" << overlap
-              << " reverse=" << reverse_overlap << " drift=" << drift << " accepted=" << c.consistent_;
 }
 
 void LoopClosing::AppendOdometry() {
@@ -747,18 +783,15 @@ bool LoopClosing::PoseOptimization(bool final, const std::vector<Rescue>* batch,
                 }
             }
             if (worst == edge_loops_.size()) break;
-            LOG(INFO) << "online chi2 reject " << worst << " " << peak;
+            LOG(INFO) << "online chi2 reject " << worst << " " << peak << " edge="
+                      << edge_loops_[worst]->GetVertex(0)->GetId() << "->"
+                      << edge_loops_[worst]->GetVertex(1)->GetId();
             edge_loops_[worst]->SetLevel(1);
             for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
             optimizer_->InitializeOptimization();
             optimizer_->Optimize(20);
             online_resolved = true;
         }
-    }
-    for (const auto& edge : edge_loops_) {
-        if (edge->GetVertex(1)->GetId() != cur_kf_->GetID()) continue;
-        LOG(INFO) << "DIAG_SOLVE " << std::setprecision(10) << edge->GetVertex(0)->GetId() << " "
-                  << cur_kf_->GetID() << " " << edge->Chi2() << " " << edge->GetError().head<3>().norm();
     }
     /// remove outliers
     int cnt_outliers = 0;
@@ -773,6 +806,8 @@ bool LoopClosing::PoseOptimization(bool final, const std::vector<Rescue>* batch,
         }
 
         if (final && (!std::isfinite(e->Chi2()) || e->Chi2() > options_.loop_chi2_)) {
+            LOG(INFO) << "Loop final reject " << e->GetVertex(0)->GetId() << "->"
+                      << e->GetVertex(1)->GetId() << " chi2=" << e->Chi2();
             e->SetLevel(1);
             rejected = true;
             cnt_outliers++;
@@ -801,15 +836,12 @@ bool LoopClosing::PoseOptimization(bool final, const std::vector<Rescue>* batch,
         LOG(INFO) << "loop outliers: " << cnt_outliers << "/" << edge_loops_.size();
     }
 
-    for (const auto& edge : edge_loops_) {
-        const auto i=edge->GetVertex(0)->GetId(), j=edge->GetVertex(1)->GetId();
-        if (j != cur_kf_->GetID()) continue;
-        const auto rel = kf_vert_[i]->Estimate().inverse()*kf_vert_[j]->Estimate();
-        const auto err=edge->GetMeasurement().inverse()*rel;
-        LOG(INFO) << "DIAG_POST " << std::setprecision(10) << i << " " << j << " " << edge->Level() << " "
-                  << err.translation().norm() << " " << err.translation().z() << " " << err.so3().log().norm() << " "
-                  << (before_solve[j].translation()-before_solve[0].translation()).z() << " "
-                  << (kf_vert_[j]->Estimate().translation()-kf_vert_[0]->Estimate().translation()).z();
+    const size_t first_logged = final ? 0 : edge_loops_.size() - candidates_.size();
+    for (size_t k = first_logged; k < edge_loops_.size(); ++k) {
+        const auto& edge = edge_loops_[k];
+        LOG(INFO) << (final ? "Loop final edge " : "Loop added edge ")
+                  << edge->GetVertex(0)->GetId() << "->" << edge->GetVertex(1)->GetId()
+                  << " level=" << edge->Level() << " chi2=" << edge->Chi2();
     }
     /// get results
     for (auto& vert : kf_vert_) {
@@ -827,6 +859,19 @@ bool LoopClosing::PoseOptimization(bool final, const std::vector<Rescue>* batch,
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
     return true;
+}
+
+void LoopClosing::LogLoopStats() const {
+    const auto top2_active = std::count_if(offline_backups_.begin(), offline_backups_.end(), [&](const LoopCandidate& c) {
+        return std::any_of(edge_loops_.begin(), edge_loops_.end(), [&](const auto& edge) {
+            return edge->Level() == 0 && size_t(edge->GetVertex(0)->GetId()) == c.idx1_ &&
+                   size_t(edge->GetVertex(1)->GetId()) == c.idx2_;
+        });
+    });
+    LOG(INFO) << "Loop stats rescue_gate=" << rescue_gates_ << " rescue_attempt=" << rescue_attempts_
+              << " rescue_admitted=" << rescue_admitted_ << " rescue_rollback=" << rescue_rollbacks_
+              << " offline_top2_attempt=" << offline_top2_attempts_
+              << " offline_top2_confirmed=" << offline_backups_.size() << " offline_top2_active=" << top2_active;
 }
 
 }  // namespace lightning
