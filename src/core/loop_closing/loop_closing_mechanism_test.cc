@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <limits>
 
 namespace lightning {
 
@@ -207,6 +208,122 @@ void OnlineDoesNotUseBackupAndKeepsPCMGuard() {
     assert(guard.offline_backups_.empty());
 }
 
+// Exercise the production orchestration while controlling registration outcomes.
+class AnchorBEVProbe : public LoopClosingProbe {
+ public:
+    explicit AnchorBEVProbe(bool online = false, int count = 60) : LoopClosingProbe(online, count) {
+        for (auto& kf : all_keyframes_) {
+            PointType point;
+            point.x = point.y = point.z = 0;
+            kf->GetCloud()->push_back(point);
+        }
+    }
+
+    LoopCandidate Run(const Vec3d& displacement, bool prior_only = false) {
+        const SE3 history(SO3(), Vec3d(4, -5, 6));
+        all_keyframes_[0]->SetLIOPose(history);
+        const SE3 prior(SO3::exp(Vec3d(-0.2, 0.1, 0.4)), history.translation() + displacement);
+        expected_anchor = prior.matrix().cast<float>();
+        expected_anchor.block<3, 1>(0, 3) = history.translation().cast<float>();
+        LoopCandidate c(0, 60);
+        c.Tij_ = history.inverse() * prior;
+        ComputeForCandidate(c, prior_only);
+        return c;
+    }
+
+    void DetectWithDistantHistory() {
+        for (int i = 0; i <= 60; ++i) {
+            auto pose = all_keyframes_[i]->GetOptPose();
+            pose.translation() = cur_kf_->GetOptPose().translation() + Vec3d(0.1 * i, 0, 0);
+            all_keyframes_[i]->SetOptPose(pose);
+        }
+        Active(Candidate(0, 5));
+        DetectLoopCandidates();
+        assert(anchors_.empty() && rescue_gates_ == 0 && rescue_attempts_ == 0);
+    }
+
+    using LoopClosing::anchor_bev_fallback_triggers_;
+    using LoopClosing::anchor_bev_fallback_replacements_;
+    mutable std::vector<Mat4f> bev_seeds;
+    std::vector<Mat4f> refine_seeds;
+    Mat4f expected_anchor;
+    bool invalid_bev = false, shift_regular_bev = false;
+    std::vector<LoopCandidate> results;
+
+ protected:
+    Mat4f CoarseAlignBEV(const PointCloudType&, const PointCloudType&, const Mat4f& seed) const override {
+        bev_seeds.push_back(seed);
+        Mat4f result = seed;
+        if (invalid_bev) result(0, 0) = std::numeric_limits<float>::quiet_NaN();
+        else if (shift_regular_bev && bev_seeds.size() == 1) result(0, 3) += 1;
+        return result;
+    }
+
+    void RefineCandidate(LoopCandidate& c, const CloudPtr&, const CloudPtr&, Mat4f seed, Rescue*) override {
+        const size_t index = refine_seeds.size();
+        refine_seeds.push_back(seed);
+        if (!results.empty()) {
+            assert(index < results.size());
+            c = results[index];
+        }
+    }
+};
+
+void AnchorBEVTriggerBoundaries() {
+    for (bool online : {false, true}) {
+        for (const Vec3d& displacement : {Vec3d(11.9, 0, 100), Vec3d(12, 0, 0),
+                                          Vec3d(0, -12, 0), Vec3d(0, 12.01, 0), Vec3d(9, 9, 0)}) {
+            for (bool prior_only : {false, true}) {
+                AnchorBEVProbe p(online);
+                p.Run(displacement, prior_only);
+                const bool triggered = !prior_only && displacement.head<2>().norm() > 12;
+                assert(p.anchor_bev_fallback_triggers_ == size_t(triggered));
+                assert(p.bev_seeds.size() == (prior_only ? 0 : 1 + size_t(triggered)));
+                assert(p.refine_seeds.size() == 1 + size_t(triggered));
+                if (triggered) {
+                    assert((p.bev_seeds.back() - p.expected_anchor).norm() < 1e-6);
+                    assert((p.refine_seeds.back() - p.expected_anchor).norm() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+void AnchorBEVSelectionAndGates() {
+    for (bool online : {false, true}) {
+        for (int scenario = 0; scenario < 9; ++scenario) {
+            AnchorBEVProbe p(online);
+            auto original = p.Candidate(0, 60, 0, 0.8);
+            auto anchored = p.Candidate(0, 60, -42, 0.9);  // Exactly 18m is allowed.
+            if (scenario == 1) anchored.consistent_ = false;
+            if (scenario == 2) anchored.ndt_score_ = 0.6;
+            if (scenario == 3) anchored.Tij_.translation().x() = 18.001;
+            if (scenario == 4) anchored.ndt_score_ = 0.8;
+            if (scenario == 5) { original.consistent_ = false; anchored.ndt_score_ = 0.7; }
+            if (scenario == 6) p.invalid_bev = true;
+            if (scenario == 7) {
+                p.shift_regular_bev = true;
+                auto regular = original;
+                regular.ndt_score_ = 0.95;
+                p.results = {original, regular, anchored};
+            } else {
+                p.results = {original, anchored};
+            }
+            if (scenario == 8) {
+                p.results[1].Tij_.translation() = Vec3d(0, 0, 18.001);
+            }
+            const auto selected = p.Run(Vec3d(13, 0, 9));
+            const bool replaced = scenario == 0 || scenario == 5;
+            assert(p.anchor_bev_fallback_triggers_ == 1);
+            assert(p.anchor_bev_fallback_replacements_ == size_t(replaced));
+            assert(selected.ndt_score_ == (replaced ? anchored.ndt_score_ : scenario == 7 ? 0.95 : original.ndt_score_));
+            assert(p.refine_seeds.size() == (scenario == 6 ? 1 : scenario == 7 ? 3 : 2));
+        }
+    }
+    AnchorBEVProbe production(true, 160);
+    production.DetectWithDistantHistory();
+}
+
 }  // namespace lightning
 
 int main(int, char** argv) {
@@ -225,7 +342,9 @@ int main(int, char** argv) {
     Top2BackupWins(true);
     Top2BothFailAndDeduplicate();
     OnlineDoesNotUseBackupAndKeepsPCMGuard();
-    std::cout << "PASS: 12 production loop mechanism scenarios\n";
+    AnchorBEVTriggerBoundaries();
+    AnchorBEVSelectionAndGates();
+    std::cout << "PASS: 51 production loop mechanism scenarios (12 existing, 39 anchor BEV)\n";
     google::ShutdownGoogleLogging();
     return 0;
 }

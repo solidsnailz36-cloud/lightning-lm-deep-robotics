@@ -79,6 +79,8 @@ LoopClosing::~LoopClosing() {
         kf_thread_.Quit();
     }
     LogLoopStats();
+    LOG(INFO) << "anchor_bev_fallback triggered=" << anchor_bev_fallback_triggers_
+              << " replaced=" << anchor_bev_fallback_replacements_;
 }
 
 void LoopClosing::Init(const std::string yaml_path) {
@@ -176,7 +178,7 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 
     // 位姿图优化
     AppendOdometry();
-    if (!options_.online_mode_ || !candidates_.empty() || anchors_.empty() || !TryRescue()) PoseOptimization();
+    PoseOptimization();
 
     last_kf_ = kf;
 }
@@ -231,17 +233,6 @@ void LoopClosing::DetectLoopCandidates(bool final) {
     }
     std::sort(nearby.begin(), nearby.end());
     const size_t limit = options_.online_mode_ ? 8 : 2;
-    if (options_.online_mode_ && !final && nearby.size() > limit &&
-        std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
-        for (size_t k = limit; k < nearby.size() && anchors_.size() < 3; ++k) {
-            const int id = nearby[k].second;
-            if (std::any_of(nearby.begin(), nearby.begin() + limit,
-                            [id](const auto& p) { return std::abs(p.second - id) < 6; })) continue;
-            if (std::none_of(anchors_.begin(), anchors_.end(), [id](int a) { return std::abs(a - id) < 6; })) {
-                anchors_.push_back(id);
-            }
-        }
-    }
     if (nearby.size() > limit) nearby.resize(limit);
     std::optional<LoopCandidate> best;
     std::optional<LoopCandidate> backup;
@@ -625,9 +616,27 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, bool prior_on
     // Ground occupancy can give a distant, ambiguous peak. Verify the odometry seed independently.
     LoopCandidate alternative = c;
     RefineCandidate(c, submap_kf1, submap_kf2, Tw2);
-    if (!bev.allFinite() || (bev - Tw2).norm() < 0.01) return;
-    RefineCandidate(alternative, submap_kf1, submap_kf2, bev);
-    if (alternative.consistent_ && (!c.consistent_ || alternative.ndt_score_ > c.ndt_score_)) c = alternative;
+    if (bev.allFinite() && (bev - Tw2).norm() >= 0.01) {
+        RefineCandidate(alternative, submap_kf1, submap_kf2, bev);
+        if (alternative.consistent_ && (!c.consistent_ || alternative.ndt_score_ > c.ndt_score_)) c = alternative;
+    }
+    if (!prior_only &&
+        (prior.translation() - kf1->GetLIOPose().translation()).head<2>().norm() > 12.0) {
+        ++anchor_bev_fallback_triggers_;
+        Mat4f Tw2_anchor = prior.matrix().cast<float>();
+        Tw2_anchor.block<3, 1>(0, 3) = kf1->GetLIOPose().translation().cast<float>();
+        const Mat4f bev_anchor = CoarseAlignBEV(*submap_kf1, *submap_kf2, Tw2_anchor);
+        if (bev_anchor.allFinite()) {
+            LoopCandidate anchor_alt = c;
+            RefineCandidate(anchor_alt, submap_kf1, submap_kf2, bev_anchor);
+            if (anchor_alt.consistent_ && anchor_alt.ndt_score_ > options_.ndt_score_th_ &&
+                anchor_alt.Tij_.translation().norm() <= 18.0 &&
+                (!c.consistent_ || anchor_alt.ndt_score_ > c.ndt_score_)) {
+                c = anchor_alt;
+                ++anchor_bev_fallback_replacements_;
+            }
+        }
+    }
 }
 
 void LoopClosing::RefineCandidate(LoopCandidate& c, const CloudPtr& submap_kf1, const CloudPtr& submap_kf2,

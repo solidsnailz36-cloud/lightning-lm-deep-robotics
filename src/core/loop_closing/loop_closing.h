@@ -54,7 +54,7 @@ class LoopClosing {
     };
 
     LoopClosing(Options options = Options()) { options_ = options; }
-    ~LoopClosing();
+    virtual ~LoopClosing();
 
     void Init(const std::string yaml_path);
 
@@ -90,7 +90,7 @@ class LoopClosing {
     bool MatchRescueCandidates(std::vector<Rescue> gated);
     bool SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle);
     void ComputeForCandidate(LoopCandidate& c, bool prior_only = false, Rescue* rescue = nullptr);
-    void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed, Rescue* rescue = nullptr);
+    virtual void RefineCandidate(LoopCandidate& c, const CloudPtr& target, const CloudPtr& source, Mat4f seed, Rescue* rescue = nullptr);
 
     /// 优化位姿
     void AppendOdometry();
@@ -114,8 +114,9 @@ class LoopClosing {
     std::optional<size_t> rescue_attempt_j_;
     size_t rescue_gates_ = 0, rescue_attempts_ = 0, rescue_admitted_ = 0, rescue_rollbacks_ = 0;
     size_t offline_top2_attempts_ = 0;
+    size_t anchor_bev_fallback_triggers_ = 0, anchor_bev_fallback_replacements_ = 0;
     std::vector<LoopCandidate> offline_backups_;
-    Mat4f CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source, const Mat4f& seed) const;
+    virtual Mat4f CoarseAlignBEV(const PointCloudType& target, const PointCloudType& source, const Mat4f& seed) const;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
 
