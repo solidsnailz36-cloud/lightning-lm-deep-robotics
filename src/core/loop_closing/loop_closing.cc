@@ -302,6 +302,20 @@ void LoopClosing::ComputeLoopCandidates() {
             LOG(INFO) << "Loop Top2 backup " << succ_candidates[1].idx1_ << "->" << primary.idx2_;
         }
     }
+    if (!confirmed && primary.ndt_score_ >= 1.4 && primary.Tij_.translation().norm() > 6.0 &&
+        std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
+        const auto& history = all_keyframes_[primary.idx1_];
+        LoopCandidate retry(primary.idx1_, primary.idx2_);
+        retry.Tij_ = history->GetOptPose().inverse() * all_keyframes_[primary.idx2_]->GetOptPose();
+        const SE3 prior = history->GetLIOPose() * retry.Tij_;
+        if ((prior.translation() - history->GetLIOPose().translation()).head<2>().norm() <= 6.0) {
+            // Center the prior in the target frame before caching the original primary.
+            retry.Tij_.translation().setZero();
+            ComputeForCandidate(retry, true);
+            confirmed = retry.consistent_ && retry.ndt_score_ > options_.ndt_score_th_ && Confirm(retry);
+            LOG(INFO) << "Loop centered retry " << retry.idx1_ << "->" << retry.idx2_ << " confirmed=" << confirmed;
+        }
+    }
     if (!options_.online_mode_) {
         pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const LoopCandidate& c) {
             return c.idx2_ == primary.idx2_;
@@ -632,6 +646,10 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c, bool prior_on
             if (anchor_alt.consistent_ && anchor_alt.ndt_score_ > options_.ndt_score_th_ &&
                 anchor_alt.Tij_.translation().norm() <= 18.0 &&
                 (!c.consistent_ || anchor_alt.ndt_score_ > c.ndt_score_)) {
+                const double angle = (c.Tij_.inverse() * anchor_alt.Tij_).so3().log().norm();
+                const bool veto = !c.consistent_ && angle > 45.0 * M_PI / 180.0;
+                LOG(INFO) << "Loop anchor " << c.idx1_ << "->" << c.idx2_ << " veto=" << veto;
+                if (veto) return;
                 c = anchor_alt;
                 ++anchor_bev_fallback_replacements_;
             }

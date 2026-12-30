@@ -211,7 +211,8 @@ void OnlineDoesNotUseBackupAndKeepsPCMGuard() {
 // Exercise the production orchestration while controlling registration outcomes.
 class AnchorBEVProbe : public LoopClosingProbe {
  public:
-    explicit AnchorBEVProbe(bool online = false, int count = 60) : LoopClosingProbe(online, count) {
+    explicit AnchorBEVProbe(bool online = false, int count = 60, double spacing = 1.0)
+        : LoopClosingProbe(online, count, spacing) {
         for (auto& kf : all_keyframes_) {
             PointType point;
             point.x = point.y = point.z = 0;
@@ -230,6 +231,8 @@ class AnchorBEVProbe : public LoopClosingProbe {
         ComputeForCandidate(c, prior_only);
         return c;
     }
+
+    void SetQueryPrior(const SE3& prior) { cur_kf_->SetOptPose(prior); }
 
     void DetectWithDistantHistory() {
         for (int i = 0; i <= 60; ++i) {
@@ -324,6 +327,67 @@ void AnchorBEVSelectionAndGates() {
     production.DetectWithDistantHistory();
 }
 
+void AnchorRotationVeto() {
+    for (bool consistent : {false, true}) {
+        for (double degrees : {44.9, 45.1}) {
+            AnchorBEVProbe p;
+            auto original = p.Candidate(0, 60);
+            original.consistent_ = consistent;
+            auto alt = p.Candidate(0, 60, -50, 1.1);
+            alt.Tij_.so3() = SO3::exp(Vec3d(degrees * M_PI / 180.0, 0, 0));
+            p.results = {original, alt};
+            const auto selected = p.Run(Vec3d(13, 0, 0));
+            const bool replaced = consistent || degrees < 45;
+            assert(p.anchor_bev_fallback_replacements_ == size_t(replaced));
+            assert(selected.ndt_score_ == (replaced ? alt.ndt_score_ : original.ndt_score_));
+            assert(selected.consistent_ == (replaced || consistent));
+        }
+    }
+}
+
+void CenteredRetry() {
+    enum Case { NoActive, Inactive, FarPrior, ShortMatch, LowScore, PrimaryWins, BackupWins,
+                Inconsistent, Weak, Translation, Rotation, Reverse, Pair, Direct };
+    for (auto test : {NoActive, Inactive, FarPrior, ShortMatch, LowScore, PrimaryWins, BackupWins,
+                      Inconsistent, Weak, Translation, Rotation, Reverse, Pair, Direct}) {
+        const bool online = test == Reverse || test == Pair;
+        AnchorBEVProbe p(online, 60, 0.1);
+        const SE3 prior(SO3::exp(Vec3d(0.1, 0, 0.2)), Vec3d(test == FarPrior ? 6.01 : 6, 0, 9));
+        p.SetQueryPrior(prior);
+        if (test != NoActive) p.Active(p.Candidate(0, 35, online ? 10 : 0));
+        if (test == Inactive) p.edge_loops_.front()->SetLevel(1);
+        auto primary = p.Candidate(0, 60, 0, test == LowScore ? 1.39 : 1.4);
+        primary.Tij_.translation() = Vec3d(0, 0, test == ShortMatch ? 6 : 6.01);
+        if (test == PrimaryWins) primary = p.Candidate(0, 60, 0.1, 1.4);
+        p.candidates_ = {primary, p.Candidate(1, 60, test == BackupWins ? 0 : 10)};
+        auto retry = p.Candidate(0, 60, test == Translation ? 1.21 : 0);
+        if (test == Rotation) retry.Tij_.so3() = SO3::exp(Vec3d(3.1 * M_PI / 180.0, 0, 0));
+        if (test == Inconsistent) retry.consistent_ = false;
+        if (test == Weak) retry.ndt_score_ = 0.6;
+        if (online) {
+            p.pending_ = {p.Candidate(0, 30)};
+            if (test == Reverse) retry.overlap_ = p.pending_.front().overlap_ = 0.1;
+        }
+        p.results = {retry};
+        p.ComputeLoopCandidates();
+        assert(p.bev_seeds.empty() && p.refine_seeds.size() == size_t(test >= Inconsistent));
+        if (!p.refine_seeds.empty()) {
+            const SE3 centered(prior.so3(), Vec3d::Zero());
+            assert((p.refine_seeds.front() - centered.matrix().cast<float>()).norm() < 1e-6);
+        }
+        if (test == Direct || test == Pair || test == PrimaryWins || test == BackupWins) {
+            assert(p.pending_.empty() && p.candidates_.size() == (test == Pair ? 2 : 1));
+            assert(p.candidates_.back().idx1_ == size_t(test == BackupWins));
+            if (test == Direct) assert(p.PoseOptimization() && p.callbacks == 1 && p.edge_loops_.size() == 2);
+        } else {
+            assert(p.candidates_.empty() && p.pending_.size() == (online ? 2 : 1));
+            if (online) assert(p.pending_.front().idx2_ == 30);
+            assert(p.pending_.back().ndt_score_ == primary.ndt_score_);
+            assert((p.pending_.back().Tij_.matrix() - primary.Tij_.matrix()).norm() == 0);
+        }
+    }
+}
+
 }  // namespace lightning
 
 int main(int, char** argv) {
@@ -344,7 +408,9 @@ int main(int, char** argv) {
     OnlineDoesNotUseBackupAndKeepsPCMGuard();
     AnchorBEVTriggerBoundaries();
     AnchorBEVSelectionAndGates();
-    std::cout << "PASS: 51 production loop mechanism scenarios (12 existing, 39 anchor BEV)\n";
+    AnchorRotationVeto();
+    CenteredRetry();
+    std::cout << "PASS: 69 production loop mechanism scenarios (51 existing, 4 veto, 14 centered retry)\n";
     google::ShutdownGoogleLogging();
     return 0;
 }
