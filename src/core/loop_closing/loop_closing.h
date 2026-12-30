@@ -73,7 +73,7 @@ class LoopClosing {
     void DetectLoopCandidates(bool final = false);
 
     /// 计算回环候选位姿
-    void ComputeLoopCandidates();
+    void ComputeLoopCandidates(bool final = false);
 
     /// 计算单个回环候选
     struct Rescue {
@@ -109,7 +109,16 @@ class LoopClosing {
     std::vector<double> arc_;
     std::vector<LoopCandidate> pending_;
     bool Compatible(const LoopCandidate& a, const LoopCandidate& b, CycleError* error = nullptr) const;
-    bool Confirm(const LoopCandidate& candidate);
+    std::vector<LoopCandidate> q4b_pending_;
+    struct Q4bConfirmation {
+        const char* pool = nullptr;
+        size_t idx1 = 0, idx2 = 0;
+        std::optional<CycleError> cycle;
+        const char* reverse = "not_measured";
+        bool reverse_blocked = false;
+    };
+    bool Confirm(const LoopCandidate& candidate, Q4bConfirmation* q4b = nullptr, bool final = false);
+    void ClearConsumedPending(size_t current, size_t matched);
     void LogLoopStats() const;
     std::optional<size_t> rescue_attempt_j_;
     size_t rescue_gates_ = 0, rescue_attempts_ = 0, rescue_admitted_ = 0, rescue_rollbacks_ = 0;
