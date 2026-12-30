@@ -189,7 +189,7 @@ void LoopClosing::FinishPending() {
     candidates_.clear();
     if (last_attempt_kf_ != cur_kf_) {
         DetectLoopCandidates(true);
-        ComputeLoopCandidates(true);
+        ComputeLoopCandidates();
     }
     // At shutdown there may be no later query to corroborate a recent revisit.
     // Use a disjoint scan window and its own odometry prior for confirmation.
@@ -268,7 +268,7 @@ void LoopClosing::DetectLoopCandidates(bool final) {
               << " candidates=" << candidates_.size();
 }
 
-void LoopClosing::ComputeLoopCandidates(bool final) {
+void LoopClosing::ComputeLoopCandidates() {
     if (candidates_.empty()) {
         return;
     }
@@ -300,64 +300,6 @@ void LoopClosing::ComputeLoopCandidates(bool final) {
         if (confirmed) {
             offline_backups_.push_back(succ_candidates[1]);
             LOG(INFO) << "Loop Top2 backup " << succ_candidates[1].idx1_ << "->" << primary.idx2_;
-        }
-    }
-    if (!confirmed && primary.ndt_score_ >= 1.4 && primary.Tij_.translation().norm() > 6.0 &&
-        std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
-        const auto& history = all_keyframes_[primary.idx1_];
-        LoopCandidate retry(primary.idx1_, primary.idx2_);
-        retry.Tij_ = history->GetOptPose().inverse() * all_keyframes_[primary.idx2_]->GetOptPose();
-        const SE3 prior = history->GetLIOPose() * retry.Tij_;
-        if ((prior.translation() - history->GetLIOPose().translation()).head<2>().norm() <= 6.0) {
-            // Keep the registered retry separate from the original primary.
-            retry.Tij_.translation().setZero();
-            const SE3 seed = retry.Tij_;
-            const double missing = std::numeric_limits<double>::quiet_NaN();
-            retry.ndt_score_ = retry.reverse_overlap_ = missing;
-            ComputeForCandidate(retry, true);
-            const bool ndt_measured = !std::isnan(retry.ndt_score_);
-            const bool overlap_measured = !std::isnan(retry.reverse_overlap_);
-            const bool refined = retry.registered_ || overlap_measured || seed.matrix() != retry.Tij_.matrix();
-            const bool ndt_pass = retry.ndt_score_ > options_.ndt_score_th_;
-            const bool eligible = retry.consistent_ && ndt_pass;
-            Q4bConfirmation diagnostic;
-            bool cached = false;
-            if (eligible) {
-                confirmed = Confirm(retry, &diagnostic, final);
-                if (!confirmed && !final &&
-                    std::none_of(edge_loops_.begin(), edge_loops_.end(), [&](const auto& edge) {
-                        return edge->Level() == 0 && size_t(edge->GetVertex(1)->GetId()) == retry.idx2_;
-                    })) {
-                    q4b_pending_.erase(std::remove_if(q4b_pending_.begin(), q4b_pending_.end(), [&](const auto& other) {
-                        return other.idx2_ == retry.idx2_;
-                    }), q4b_pending_.end());
-                    q4b_pending_.push_back(retry);
-                    cached = true;
-                }
-            }
-            const auto number = [](double value) {
-                if (!std::isfinite(value)) return std::string("NA");
-                std::ostringstream out;
-                out << value;
-                return out.str();
-            };
-            LOG(INFO) << "Q4b " << retry.idx1_ << "->" << retry.idx2_
-                      << " refine=" << (refined ? "pass" : ndt_measured ? "no_output_observed" : "not_measured")
-                      << " consistent=" << (overlap_measured ? (retry.consistent_ ? "pass" : "fail") : "not_measured")
-                      << " ndt=" << (ndt_measured ? (ndt_pass ? "pass" : "fail") : "not_measured")
-                      << " rev_overlap=" << (overlap_measured ? (retry.reverse_overlap_ >= 0.05 ? "pass" : "fail")
-                                                               : "not_measured")
-                      << " reverse_value=" << number(retry.reverse_overlap_)
-                      << " pair_rev_overlap=" << (eligible ? diagnostic.reverse : "not_run")
-                      << " cached=" << (cached ? "yes" : "no")
-                      << " confirmed=" << (eligible ? (confirmed ? "pass" : "fail") : "not_run")
-                      << " ndt_score=" << number(retry.ndt_score_)
-                      << " Tij_norm3d=" << number(refined ? retry.Tij_.translation().norm() : missing)
-                      << " best_cycle_t=" << number(diagnostic.cycle ? diagnostic.cycle->trans : missing)
-                      << " best_cycle_r=" << number(diagnostic.cycle ? diagnostic.cycle->deg : missing)
-                      << " pool=" << (diagnostic.pool ? diagnostic.pool : "NA")
-                      << " edge=" << (diagnostic.pool ? std::to_string(diagnostic.idx1) + "->" +
-                                                        std::to_string(diagnostic.idx2) : "NA");
         }
     }
     if (!options_.online_mode_) {
@@ -462,105 +404,66 @@ Mat4f LoopClosing::CoarseAlignBEV(const PointCloudType& target, const PointCloud
 }
 
 void LoopClosing::ClearConsumedPending(size_t current, size_t matched) {
-    for (auto* pool : {&pending_, &q4b_pending_}) {
-        pool->erase(std::remove_if(pool->begin(), pool->end(), [&](const auto& other) {
-            return other.idx2_ == current || other.idx2_ == matched;
-        }), pool->end());
-    }
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const auto& other) {
+        return other.idx2_ == current || other.idx2_ == matched;
+    }), pending_.end());
 }
 
-bool LoopClosing::Confirm(const LoopCandidate& candidate, Q4bConfirmation* q4b, bool final) {
-    for (auto* pool : {&pending_, &q4b_pending_}) {
-        pool->erase(std::remove_if(pool->begin(), pool->end(), [&](const auto& other) {
-            return other.idx2_ + 40 < candidate.idx2_;
-        }), pool->end());
-    }
+bool LoopClosing::Confirm(const LoopCandidate& candidate) {
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const auto& other) {
+        return other.idx2_ + 40 < candidate.idx2_;
+    }), pending_.end());
     const auto is_active = [](const auto& edge) { return edge->Level() == 0; };
     const auto same_query = std::find_if(edge_loops_.begin(), edge_loops_.end(), [&](const auto& edge) {
         return is_active(edge) && size_t(edge->GetVertex(1)->GetId()) == candidate.idx2_;
     });
     if (!options_.online_mode_ && same_query != edge_loops_.end()) {
-        if (q4b) *q4b = {"active", size_t((*same_query)->GetVertex(0)->GetId()), candidate.idx2_, std::nullopt};
         ClearConsumedPending(candidate.idx2_, candidate.idx2_);
         return true;
     }
-    const auto observe = [&](const LoopCandidate& other, const char* pool, CycleError cycle,
-                             const char* reverse, bool blocked = false) {
-        if (q4b) *q4b = {pool, other.idx1_, other.idx2_, cycle, reverse, blocked};
-    };
-    const auto better_cycle = [&](const CycleError& cycle) {
-        return !q4b->cycle || cycle.deg < q4b->cycle->deg ||
-               (cycle.deg == q4b->cycle->deg && cycle.trans < q4b->cycle->trans);
-    };
-    const auto compatible = [&](const LoopCandidate& other, const char* pool, CycleError& cycle) {
-        if (Compatible(other, candidate, &cycle)) return true;
-        if (!q4b || q4b->reverse_blocked) return false;
-        // Report the closest rejected cycle in the original temporal and motion window.
-        const auto gap = std::abs(int(other.idx2_) - int(candidate.idx2_));
-        if (gap < 2 || gap > 40 || std::abs(int(other.idx1_) - int(candidate.idx1_)) > 40 ||
-            arc_[std::max(other.idx2_, candidate.idx2_)] - arc_[std::min(other.idx2_, candidate.idx2_)] < 2.0)
-            return false;
-        const auto motion = [this](size_t i, size_t j) {
-            return all_keyframes_[i]->GetLIOPose().inverse() * all_keyframes_[j]->GetLIOPose();
-        };
-        const SE3 delta = other.Tij_ * motion(other.idx2_, candidate.idx2_) * candidate.Tij_.inverse() *
-                          motion(candidate.idx1_, other.idx1_);
-        cycle = {delta.translation().norm(), delta.so3().log().norm() * 180.0 / M_PI};
-        if (better_cycle(cycle)) observe(other, pool, cycle, "not_run");
-        return false;
-    };
     for (auto it = edge_loops_.rbegin(); it != edge_loops_.rend(); ++it) {
         const auto& edge = *it;
         if (!is_active(edge)) continue;
         LoopCandidate active(edge->GetVertex(0)->GetId(), edge->GetVertex(1)->GetId());
         active.Tij_ = edge->GetMeasurement();
         CycleError cycle;
-        if (std::abs(int(active.idx2_) - int(candidate.idx2_)) >= 2 && compatible(active, "active", cycle)) {
-            if (!q4b) LOG(INFO) << "Loop confirm active " << candidate.idx1_ << "->" << candidate.idx2_
-                                 << " cycle_t=" << cycle.trans << " cycle_r=" << cycle.deg;
-            observe(active, "active", cycle, "not_run");
+        if (std::abs(int(active.idx2_) - int(candidate.idx2_)) >= 2 && Compatible(active, candidate, &cycle)) {
+            LOG(INFO) << "Loop confirm active " << candidate.idx1_ << "->" << candidate.idx2_
+                      << " cycle_t=" << cycle.trans << " cycle_r=" << cycle.deg;
             candidates_.push_back(candidate);
             ClearConsumedPending(candidate.idx2_, active.idx2_);
             return true;
         }
     }
-    const bool has_active = std::any_of(edge_loops_.begin(), edge_loops_.end(), is_active);
-    const auto pair_pending = [&](const auto& pool, const char* name) {
-        auto match = pool.end();
-        CycleError match_cycle;
-        const char* match_reverse = "not_run";
-        for (auto it = pool.begin(); it != pool.end(); ++it) {
-            CycleError cycle;
-            if (!compatible(*it, name, cycle)) continue;
-            constexpr double min_reverse = 0.15;
-            // Below this threshold the minimum is the reverse overlap only if forward clears it.
-            const bool check_reverse = options_.online_mode_ && has_active &&
-                                       it->forward_overlap_ >= min_reverse && candidate.forward_overlap_ >= min_reverse;
-            if (check_reverse && it->overlap_ < min_reverse && candidate.overlap_ < min_reverse) {
-                if (q4b && (!q4b->reverse_blocked || better_cycle(cycle))) observe(*it, name, cycle, "fail", true);
-                continue;
-            }
-            if (match == pool.end() || it->ndt_score_ > match->ndt_score_) {
-                match = it;
-                match_cycle = cycle;
-                match_reverse = check_reverse ? "pass" : "not_run";
-            }
+    auto match = pending_.end();
+    CycleError match_cycle;
+    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+        CycleError cycle;
+        if (!Compatible(*it, candidate, &cycle)) continue;
+        constexpr double min_reverse = 0.15;
+        // Below this threshold the minimum is the reverse overlap only if forward clears it.
+        if (options_.online_mode_ && it->forward_overlap_ >= min_reverse && candidate.forward_overlap_ >= min_reverse &&
+            it->overlap_ < min_reverse && candidate.overlap_ < min_reverse &&
+            std::any_of(edge_loops_.begin(), edge_loops_.end(), [](const auto& e) { return e->Level() == 0; })) {
+            continue;
         }
-        if (match == pool.end()) return false;
-        if (!q4b) LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " "
-                             << candidate.idx2_ << " cycle_t=" << match_cycle.trans << " cycle_r=" << match_cycle.deg;
-        observe(*match, name, match_cycle, match_reverse);
-        candidates_.push_back(*match);
-        candidates_.push_back(candidate);
-        ClearConsumedPending(candidate.idx2_, match->idx2_);
-        return true;
-    };
-    if (pair_pending(pending_, "pending")) return true;
-    if (q4b && !final && same_query == edge_loops_.end() && pair_pending(q4b_pending_, "q4b")) return true;
-    if (!q4b && !pending_.empty() && LoopDiagnosticLine(this, candidate.idx2_, 1))
-        LOG(INFO) << "Confirm miss " << candidate.idx1_ << "->" << candidate.idx2_ << " "
-                  << PendingMiss(candidate, pending_, all_keyframes_, arc_);
-    return false;
+        if (match == pending_.end() || it->ndt_score_ > match->ndt_score_) {
+            match = it;
+            match_cycle = cycle;
+        }
+    }
+    if (match == pending_.end()) {
+        if (!pending_.empty() && LoopDiagnosticLine(this, candidate.idx2_, 1))
+            LOG(INFO) << "Confirm miss " << candidate.idx1_ << "->" << candidate.idx2_ << " "
+                      << PendingMiss(candidate, pending_, all_keyframes_, arc_);
+        return false;
+    }
+    LOG(INFO) << "PCM pair " << match->idx1_ << " " << match->idx2_ << " " << candidate.idx1_ << " " << candidate.idx2_
+              << " cycle_t=" << match_cycle.trans << " cycle_r=" << match_cycle.deg;
+    candidates_.push_back(*match);
+    candidates_.push_back(candidate);
+    ClearConsumedPending(candidate.idx2_, match->idx2_);
+    return true;
 }
 
 bool LoopClosing::SolveRescue(const std::vector<Rescue>& batch, const CycleError& cycle) {
@@ -579,11 +482,9 @@ bool LoopClosing::SolveRescue(const std::vector<Rescue>& batch, const CycleError
     const auto used = [&](size_t j) {
         return std::any_of(batch.begin(), batch.end(), [j](const Rescue& r) { return r.edge.idx2_ == j; });
     };
-    for (auto* pool : {&pending_, &q4b_pending_}) {
-        pool->erase(std::remove_if(pool->begin(), pool->end(), [&](const auto& c) {
-            return used(c.idx2_);
-        }), pool->end());
-    }
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const auto& c) {
+        return used(c.idx2_);
+    }), pending_.end());
     rescue_pending_.erase(std::remove_if(rescue_pending_.begin(), rescue_pending_.end(), [&](const Rescue& r) {
         return used(r.edge.idx2_);
     }), rescue_pending_.end());

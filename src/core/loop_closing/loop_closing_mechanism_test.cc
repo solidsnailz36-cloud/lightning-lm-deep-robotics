@@ -4,7 +4,6 @@
 #include <cassert>
 #include <iostream>
 #include <limits>
-#include <string_view>
 
 namespace lightning {
 
@@ -212,8 +211,7 @@ void OnlineDoesNotUseBackupAndKeepsPCMGuard() {
 // Exercise the production orchestration while controlling registration outcomes.
 class AnchorBEVProbe : public LoopClosingProbe {
  public:
-    explicit AnchorBEVProbe(bool online = false, int count = 60, double spacing = 1.0)
-        : LoopClosingProbe(online, count, spacing) {
+    explicit AnchorBEVProbe(bool online = false, int count = 60) : LoopClosingProbe(online, count) {
         for (auto& kf : all_keyframes_) {
             PointType point;
             point.x = point.y = point.z = 0;
@@ -232,23 +230,6 @@ class AnchorBEVProbe : public LoopClosingProbe {
         ComputeForCandidate(c, prior_only);
         return c;
     }
-
-    void SetQueryPrior(const SE3& prior) { cur_kf_->SetOptPose(prior); }
-
-    LoopCandidate RunCentered(const LoopCandidate& retry, bool final = false) {
-        all_keyframes_[retry.idx2_]->SetOptPose(all_keyframes_[retry.idx1_]->GetOptPose());
-        auto primary = Candidate(retry.idx1_, retry.idx2_, 0, 1.4);
-        primary.Tij_.translation().z() += 7.0;
-        // Keep primaries from corroborating each other while the retries can.
-        primary.Tij_.so3() = SO3::exp(Vec3d(0.01 * retry.idx2_, 0, 0));
-        results.push_back(retry);
-        candidates_ = {primary};
-        ComputeLoopCandidates(final);
-        return primary;
-    }
-
-    using LoopClosing::Confirm;
-    using LoopClosing::q4b_pending_;
 
     void DetectWithDistantHistory() {
         for (int i = 0; i <= 60; ++i) {
@@ -361,128 +342,12 @@ void AnchorRotationVeto() {
     }
 }
 
-void CenteredRetry() {
-    enum Case { NoActive, Inactive, FarPrior, ShortMatch, LowScore, PrimaryWins, BackupWins,
-                Inconsistent, Weak, Translation, Rotation, Reverse, Pair, Direct };
-    for (auto test : {NoActive, Inactive, FarPrior, ShortMatch, LowScore, PrimaryWins, BackupWins,
-                      Inconsistent, Weak, Translation, Rotation, Reverse, Pair, Direct}) {
-        const bool online = test == Reverse || test == Pair;
-        AnchorBEVProbe p(online, 60, 0.1);
-        const SE3 prior(SO3::exp(Vec3d(0.1, 0, 0.2)), Vec3d(test == FarPrior ? 6.01 : 6, 0, 9));
-        p.SetQueryPrior(prior);
-        if (test != NoActive) p.Active(p.Candidate(0, 35, online ? 10 : 0));
-        if (test == Inactive) p.edge_loops_.front()->SetLevel(1);
-        auto primary = p.Candidate(0, 60, 0, test == LowScore ? 1.39 : 1.4);
-        primary.Tij_.translation() = Vec3d(0, 0, test == ShortMatch ? 6 : 6.01);
-        if (test == PrimaryWins) primary = p.Candidate(0, 60, 0.1, 1.4);
-        p.candidates_ = {primary, p.Candidate(1, 60, test == BackupWins ? 0 : 10)};
-        auto retry = p.Candidate(0, 60, test == Translation ? 1.21 : 0);
-        if (test == Rotation) retry.Tij_.so3() = SO3::exp(Vec3d(3.1 * M_PI / 180.0, 0, 0));
-        if (test == Inconsistent) retry.consistent_ = false;
-        if (test == Weak) retry.ndt_score_ = 0.6;
-        if (online) {
-            p.pending_ = {p.Candidate(0, 30)};
-            if (test == Reverse) retry.overlap_ = p.pending_.front().overlap_ = 0.1;
-        }
-        p.results = {retry};
-        p.ComputeLoopCandidates();
-        assert(p.bev_seeds.empty() && p.refine_seeds.size() == size_t(test >= Inconsistent));
-        if (!p.refine_seeds.empty()) {
-            const SE3 centered(prior.so3(), Vec3d::Zero());
-            assert((p.refine_seeds.front() - centered.matrix().cast<float>()).norm() < 1e-6);
-        }
-        if (test == Direct || test == Pair || test == PrimaryWins || test == BackupWins) {
-            assert(p.pending_.empty() && p.candidates_.size() == (test == Pair ? 2 : 1));
-            assert(p.candidates_.back().idx1_ == size_t(test == BackupWins));
-            if (test == Direct) assert(p.PoseOptimization() && p.callbacks == 1 && p.edge_loops_.size() == 2);
-        } else {
-            assert(p.candidates_.empty() && p.pending_.size() == (online ? 2 : 1));
-            if (online) assert(p.pending_.front().idx2_ == 30);
-            assert(p.pending_.back().ndt_score_ == primary.ndt_score_);
-            assert((p.pending_.back().Tij_.matrix() - primary.Tij_.matrix()).norm() == 0);
-        }
-    }
-}
-
-void IsolatedCenteredRetry() {
-    // An unmatched retry keeps the full registration in a separate, per-query slot.
-    {
-        AnchorBEVProbe p(true, 110, 0.1);
-        p.Active(p.Candidate(0, 10));
-        auto retry = p.Candidate(0, 60, 0, 1.1);
-        retry.forward_overlap_ = 0.71;
-        retry.overlap_ = retry.reverse_overlap_ = 0.43;
-        const auto primary = p.RunCentered(retry);
-        p.RunCentered(retry);
-        assert(p.candidates_.empty() && p.q4b_pending_.size() == 1);
-        const auto& cached = p.q4b_pending_.front();
-        assert(cached.ndt_score_ == 1.1 && cached.forward_overlap_ == 0.71 && cached.reverse_overlap_ == 0.43);
-        assert(cached.overlap_ == 0.43 && cached.consistent_ && cached.registered_);
-        assert(cached.Tij_.matrix() == retry.Tij_.matrix());
-        assert(p.pending_.front().Tij_.matrix() == primary.Tij_.matrix());
-        assert(!p.Confirm(p.Candidate(0, 81)));
-        p.RunCentered(p.Candidate(0, 81), true);
-        assert(p.candidates_.empty() && p.q4b_pending_.size() == 1);
-    }
-    // Test both cycle limits, online overlap, and admission through the existing optimizer.
-    {
-        for (const auto mode : {0, 1, 2, 3}) {
-            AnchorBEVProbe p(true, 110, 0.1);
-            p.Active(p.Candidate(0, 10));
-            auto prev = p.Candidate(0, 60, 0, 1.15);
-            auto next = p.Candidate(0, 81, mode == 1 ? 1.21 : 0);
-            if (mode == 2) next.Tij_.so3() = SO3::exp(Vec3d(3.1 * M_PI / 180.0, 0, 0));
-            prev.reverse_overlap_ = prev.overlap_ = 0.1;
-            next.reverse_overlap_ = next.overlap_ = mode == 3 ? 0.1 : 0.4;
-            p.RunCentered(prev);
-            p.RunCentered(next);
-            if (mode == 0) {
-                assert(p.candidates_.size() == 2 && p.candidates_.front().ndt_score_ == 1.15);
-                assert(p.candidates_.back().idx2_ == 81 && p.pending_.empty() && p.q4b_pending_.empty());
-                assert(p.PoseOptimization() && p.callbacks == 1 && p.edge_loops_.size() == 3);
-                assert(p.edge_loops_[1]->Level() == 0 && p.edge_loops_[2]->Level() == 0);
-            } else {
-                assert(p.candidates_.empty() && p.q4b_pending_.size() == 2);
-            }
-        }
-    }
-    // Rejected registrations leave only the original primaries eligible for ordinary confirmation.
-    {
-        AnchorBEVProbe p(false, 110, 0.1);
-        p.Active(p.Candidate(0, 10));
-        auto inconsistent = p.Candidate(0, 60);
-        inconsistent.consistent_ = false;
-        inconsistent.reverse_overlap_ = 0.04;
-        auto weak = p.Candidate(0, 81, 0, 0.6);
-        weak.registered_ = false;
-        weak.reverse_overlap_ = std::numeric_limits<double>::quiet_NaN();
-        p.RunCentered(inconsistent);
-        p.RunCentered(weak);
-        assert(p.q4b_pending_.empty() && p.candidates_.empty() && p.pending_.size() == 2);
-    }
-    // The ordinary confirmation entry point prunes both caches at the same boundary.
-    {
-        AnchorBEVProbe p(false, 110, 0.1);
-        p.Active(p.Candidate(0, 10));
-        p.RunCentered(p.Candidate(0, 60));
-        const auto nonmatch = p.Candidate(0, 100, 10);
-        assert(!p.Confirm(nonmatch) && p.pending_.size() == 1 && p.q4b_pending_.size() == 1);
-        assert(!p.Confirm(p.Candidate(0, 101, 10)) && p.pending_.empty() && p.q4b_pending_.empty());
-    }
-}
-
 }  // namespace lightning
 
-int main(int argc, char** argv) {
+int main(int, char** argv) {
     google::InitGoogleLogging(argv[0]);
     FLAGS_logtostderr = true;
     using namespace lightning;
-    if (argc == 2 && std::string_view(argv[1]) == "--q4b-only") {
-        IsolatedCenteredRetry();
-        std::cout << "PASS: 4 isolated Q4b scenarios\n";
-        google::ShutdownGoogleLogging();
-        return 0;
-    }
     RescueLowerScoreAndCleanup();
     RescueNoMatchKeepsStableBest();
     RescueDirectSingleTransaction();
@@ -498,10 +363,7 @@ int main(int argc, char** argv) {
     AnchorBEVTriggerBoundaries();
     AnchorBEVSelectionAndGates();
     AnchorRotationVeto();
-    CenteredRetry();
-    std::cout << "PASS: 69 production loop mechanism scenarios (51 existing, 4 veto, 14 centered retry)\n";
-    IsolatedCenteredRetry();
-    std::cout << "PASS: 4 isolated Q4b scenarios\n";
+    std::cout << "PASS: 55 production loop mechanism scenarios (51 existing, 4 veto)\n";
     google::ShutdownGoogleLogging();
     return 0;
 }
